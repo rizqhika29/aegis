@@ -25,8 +25,11 @@ directory; no environment variables or framework preset are needed. Because the
 router is hash-based (`#/proposals/P-1023`), the server only ever needs to
 serve `index.html`; no SPA rewrite rule is required.
 
-To deploy only this folder, set Vercel's Root Directory to `frontend` and use
-the "Other" framework preset instead.
+Keep Vercel's Root Directory at the repository root. If the project was created
+with Root Directory `frontend`, clear the dashboard's Output Directory and
+Build Command overrides before redeploying. With Root Directory `frontend` and
+Output Directory `frontend`, Vercel looks for `frontend/frontend` and fails
+with `STATIC_BUILD_NO_OUT_DIR`.
 
 ## Routes
 

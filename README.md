@@ -183,6 +183,12 @@ directory at the repository root, and deploy; there are no environment
 variables, install steps, or framework presets to configure. Hash routing means
 no rewrite rules are needed.
 
+If Vercel reports `STATIC_BUILD_NO_OUT_DIR`, the project's Root Directory is
+set to `frontend` while the dashboard also overrides Output Directory to
+`frontend`, so Vercel looks for `frontend/frontend`. Set Root Directory back
+to the repository root and clear the Build Command, Install Command, and Output
+Directory overrides.
+
 ## Networks
 
 | Network | Endpoint | Setup |
