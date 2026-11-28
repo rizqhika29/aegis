@@ -104,8 +104,10 @@ python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
 
-# validate the contract against the pinned runner
-genvm-lint check contracts/dao_guard.py
+# fast syntax/safety checks + SDK validation against the pinned runner
+genvm-lint lint contracts/dao_guard.py
+genvm-lint validate contracts/dao_guard.py
+# genvm-lint check runs both (first run downloads the ~310 MB GenVM bundle)
 
 # fast tests (mocked web + LLM, no server)
 $env:GENVM_VERSION = "v0.6.0-rc14"
@@ -128,8 +130,8 @@ Studio networks charge fees; the test module quotes them through
 
 ## Deploy
 
-```bash
-copy .env.example .env      # set GENLAYER_PRIVATE_KEY
+```powershell
+Copy-Item .env.example .env   # then set GENLAYER_PRIVATE_KEY
 python deploy/deploy_dao.py --network testnet_bradbury --name "My DAO"
 ```
 
