@@ -1,0 +1,23 @@
+{
+  "name": "genlayerlabs",
+  "owner": {
+    "name": "GenLayer Labs"
+  },
+  "plugins": [
+    {
+      "name": "genlayernode",
+      "source": "./plugins/genlayernode",
+      "description": "Interactive wizard to set up and update a GenLayer validator node on Linux, for any active GenLayer network (current phase and node version resolved at run time)."
+    },
+    {
+      "name": "genlayer-dev",
+      "source": "./plugins/genlayer-dev",
+      "description": "Development skills for GenLayer intelligent contracts: pinned GenVM runner versions, linting, direct mode tests, and integration tests."
+    },
+    {
+      "name": "genlayer-docs",
+      "source": "./plugins/genlayer-docs",
+      "description": "Search GenLayer protocol and SDK documentation through the hosted Docs MCP service."
+    }
+  ]
+}

@@ -1,0 +1,160 @@
+# DAO Guard
+
+**A constitutional guardrail layer for DAOs, enforced by GenLayer consensus.**
+
+DAO Guard is an Intelligent Contract that gives a DAO a machine-readable
+constitution, a weighted membership, a guardian council and a treasury ledger.
+Every proposal that spends treasury value or changes policy is judged against
+the constitution by a non-deterministic review, and the ruling is stored as an
+append-only audit record with the violated clauses, a risk score, the evidence
+digest and the deterministic safety flags that were applied on top of the model.
+
+```
+proposal ──▶ deterministic pre-checks ──▶ leader review (web + LLM) ──▶ validator re-run
+                                              │                          │
+                                              └────── equivalence ◀──────┘
+                                                         │
+                                          deterministic overrides (always win)
+                                                         │
+                              ALLOW ──▶ weighted vote ──▶ execute ──▶ claim
+                              VETO  ──▶ appeal (once, new evidence required)
+                              ESCALATE ──▶ supermajority override vote
+```
+
+---
+
+## Why this needs GenLayer
+
+A guard is only useful if it can judge *meaning*: is this spend consistent with
+the charter, is the evidence real, is the rationale hiding a conflict of
+interest, is the proposal trying to prompt-inject its reviewer? That judgment is
+subjective, so it cannot live in a deterministic EVM contract.
+
+GenLayer makes the judgment itself consensus-critical. The leader fetches public
+evidence, asks the model for a structured ruling, and validators independently
+re-run the same work and compare only the stable fields (verdict, risk band,
+violated clause overlap, injection flag). Prose is allowed to differ; the ruling
+is not. Everything that *can* be deterministic — treasury limits, action shape,
+zero recipients, quorum math, who may veto — stays deterministic and outranks
+the model.
+
+## Guard design
+
+1. **Bounded judgment.** The model classifies a proposal against the active
+   clauses. It never moves money and never bypasses arithmetic.
+2. **Deterministic overrides.** Insufficient treasury or malformed actions force
+   a `VETO`. An above-limit spend, missing/unreachable evidence, or a
+   prompt-injection signal downgrades an `ALLOW` to `ESCALATE`.
+3. **Nothing auto-passes on suspicion.** An escalated proposal needs the higher
+   `override_bps` supermajority; a vetoed proposal can only be revived by one
+   appeal that brings genuinely new evidence.
+4. **Pull payments.** `execute` debits the treasury and credits the
+   beneficiary's claim; `claim` performs the native transfer. A failed transfer
+   can never strand or double-spend funds.
+5. **Append-only audit.** Reviews are never overwritten. Each one stores the
+   evidence digest (sha256 of URL + status + extracted text) so the ruling can
+   be checked against what the reviewer actually saw.
+6. **Freeze switch.** Any guardian can freeze voting, execution and claims; only
+   the owner can unfreeze.
+
+## Contract API
+
+| Method | Kind | Who | Purpose |
+|---|---|---|---|
+| `deposit()` | payable write | anyone | fund the treasury |
+| `claim()` | write | beneficiary | withdraw an executed payout |
+| `add_clause / update_clause / set_clause_active` | write | owner | amend the constitution |
+| `set_governance(quorum, approval, override, max_auto)` | write | owner | tune thresholds |
+| `add_member / remove_member` | write | owner | manage weighted membership |
+| `add_guardian / remove_guardian` | write | owner | manage the guardian council |
+| `create_proposal(...)` | write | member | submit a treasury/policy proposal |
+| `review_proposal(id)` | write | member | run the guard review (once) |
+| `appeal(id, new_evidence, justification)` | write | proposer | one appeal after a veto |
+| `vote(id, support)` | write | member | weighted vote, changeable |
+| `finalize(id)` | write | anyone | check quorum + approval threshold |
+| `execute(id)` | write | anyone | credit an approved payout |
+| `freeze(reason) / unfreeze()` | write | guardian / owner | emergency controls |
+| `get_*` | view | anyone | constitution, proposals, reviews, tally, treasury |
+
+Proposal lifecycle:
+
+```
+pending ──review──▶ allowed ──vote+finalize──▶ approved ──execute──▶ executed
+   │                  │                          │
+   ├──▶ vetoed ──appeal──▶ allowed | vetoed      └──▶ rejected
+   └──▶ escalated ──vote+finalize(override)──▶ approved | rejected
+```
+
+## Repository layout
+
+```
+contracts/dao_guard.py          the Intelligent Contract (v0.4 runner)
+tests/direct/                   fast in-memory tests with web/LLM mocks
+tests/integration/              consensus tests against a real network
+deploy/deploy_dao.py            deploy from the CLI with genlayer-py
+docs/ARCHITECTURE.md            design, storage layout, threat model
+docs/CONSTITUTION.md            sample charter and governance parameters
+.claude/skills/                 vendored GenLayer skills (contracts, lint, tests)
+```
+
+## Quickstart
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+
+# validate the contract against the pinned runner
+genvm-lint check contracts/dao_guard.py
+
+# fast tests (mocked web + LLM, no server)
+$env:GENVM_VERSION = "v0.6.0-rc14"
+pytest tests/direct -q
+```
+
+Direct mode needs the GenVM bundle once (~310 MB, cached under
+`~\.cache\gltest-direct`). Pinning `GENVM_VERSION` keeps runs reproducible.
+
+## Integration tests
+
+```bash
+gltest tests/integration -v -s --network localnet
+gltest tests/integration -v -s --network studionet
+```
+
+Studio networks charge fees; the test module quotes them through
+`estimate_transaction_fees` before every deploy/write and asserts
+`tx_execution_succeeded` on each receipt.
+
+## Deploy
+
+```bash
+copy .env.example .env      # set GENLAYER_PRIVATE_KEY
+python deploy/deploy_dao.py --network testnet_bradbury --name "My DAO"
+```
+
+The script prints the contract address. On Studio you can also paste
+`contracts/dao_guard.py` into the Studio deploy screen; the pinned header is
+already correct for Studio and Testnet Bradbury Phase 3.
+
+## Security model (summary)
+
+| Threat | Mitigation |
+|---|---|
+| Malformed or deceptive actions | deterministic action validation + `INVALID_ACTIONS` veto |
+| Treasury overdraw | deterministic `INSUFFICIENT_TREASURY` veto + double-check at execute |
+| Prompt injection in proposal/evidence | heuristic signals, model flag, forced `ESCALATE`, untrusted-data framing |
+| Reviewer disagreement | validators compare verdict, risk band, clause overlap, injection flag |
+| Silent rule bypass | deterministic overrides always applied after the model returns |
+| Unauthorized spending | weighted vote + quorum + threshold, guardian freeze |
+| Failed native transfer | pull-payment claims; no push transfer in `execute` |
+| Evidence tampering after the fact | sha256 evidence digest stored per review |
+
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full threat model and
+the reasoning behind each boundary.
+
+## Status
+
+Tested in direct mode with mocked web/LLM (81 tests) and linted with
+`genvm-lint` against the pinned v0.4 runner. Integration tests require a
+running network.

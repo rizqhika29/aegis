@@ -1,0 +1,277 @@
+# DAO Guard — Architecture
+
+This document explains how the contract turns a subjective judgment into a
+consensus-critical ruling, where the determinism boundary sits, and what the
+guard does *not* protect against.
+
+## 1. Responsibilities
+
+| Layer | Responsibility |
+|---|---|
+| Constitution | Machine-readable clauses (`C1..Cn`) with severity, stored on-chain |
+| Membership | Weighted voting rights; owner-managed, deactivation keeps history |
+| Guardian council | Emergency freeze; cannot spend, cannot unveto |
+| Guard review | Fetch evidence, judge against clauses, record an auditable verdict |
+| Governance | Weighted vote, quorum, approval/override thresholds, finalization |
+| Treasury | Accounting ledger, pull-payment claims, freeze switch |
+
+The contract has no proxy and no admin upgrade path. Changing the rules means
+deploying a new contract and migrating balances through the DAO's own proposal
+flow — a deliberate trade-off for a guard that must be hard to capture.
+
+## 2. Storage layout
+
+```
+owner: Address                        dao_name: str
+constitution_title: str               constitution_version: u256
+clauses: TreeMap[str, Clause]         clause_ids: DynArray[str]
+
+members: TreeMap[Address, Member]     member_count: u256   total_weight: u256
+guardians: TreeMap[Address, bool]
+
+proposals: TreeMap[str, Proposal]     proposal_ids: DynArray[str]
+proposal_count: u256
+reviews: TreeMap[str, Review]         review_ids: DynArray[str]
+review_count: u256                    latest_review: TreeMap[str, str]
+votes: TreeMap[str, bool]             # key: "<proposal_id>|<address hex>"
+
+treasury_atto: u256                   claims: TreeMap[Address, u256]
+frozen: bool                          freeze_reason: str
+quorum_bps / approval_bps / override_bps / max_auto_atto: u256
+```
+
+`Proposal` keeps the original `actions_json` and `evidence_json` so a review can
+be reproduced from chain state alone. `Review` is immutable in practice: there is
+no update path, and `review_ids` is append-only.
+
+Scalars use `u256` and atto precision (`1 GEN = 10^18 atto`) to match the
+network's native value type. Timestamps are ISO-8601 strings from the
+deterministic VM clock.
+
+## 3. Review pipeline
+
+### 3.1 Payload assembly (deterministic)
+
+`_build_payload` reads storage and produces a single JSON string:
+
+```json
+{
+  "dao": "...", "constitution_version": 4,
+  "clauses": [{"id": "C1", "title": "...", "text": "...", "severity": "critical"}],
+  "proposal": {"proposal_id": "P0", "title": "...", "summary": "...",
+               "actions_json": "[...]", "evidence": ["https://..."],
+               "recipient": "0x...", "amount_atto": 5000000000000000000},
+  "treasury_atto": 100000000000000000000,
+  "max_auto_atto": 10000000000000000000,
+  "checks": ["ABOVE_AUTO_LIMIT"],
+  "injection_hits": [],
+  "tier": "primary"
+}
+```
+
+Only the active clauses (max 24) enter the prompt. The snapshot is stored as a
+string before `run_nondet`, so neither leader nor validators can read mutable
+storage inside the non-deterministic block.
+
+### 3.2 Deterministic pre-checks
+
+| Flag | Condition | Effect |
+|---|---|---|
+| `NO_EVIDENCE` | no evidence URLs | `ALLOW` → `ESCALATE` |
+| `THIN_RATIONALE` | summary < 80 chars (creation blocks this) | informational |
+| `INVALID_ACTIONS` | actions JSON not a non-empty array of objects | force `VETO` |
+| `ACTION_AMOUNT_MISMATCH` | transfer total > proposal amount | informational |
+| `INSUFFICIENT_TREASURY` | amount > treasury | force `VETO` |
+| `ABOVE_AUTO_LIMIT` | amount > `max_auto_atto` | `ALLOW` → `ESCALATE` |
+| `ZERO_RECIPIENT` | zero address with amount > 0 | informational |
+| `PROMPT_INJECTION` | heuristic pattern hit in title/summary/actions | `ALLOW` → `ESCALATE` |
+| `EVIDENCE_UNREACHABLE` | all URLs failed to fetch | `ALLOW` → `ESCALATE` |
+| `MODEL_INJECTION_FLAG` | model set `injection_detected` | `ALLOW` → `ESCALATE` |
+| `APPEAL` | second-tier review | informational |
+
+### 3.3 Leader work
+
+1. Fetch up to 3 evidence URLs with `gl.nondet.web.get`; normalize whitespace,
+   strip NUL bytes, truncate each document to 2,500 characters.
+2. Build the prompt: trusted constitution, untrusted `<proposal>`/`<evidence>`
+   blocks, automated signals, and the exact JSON schema.
+3. `gl.nondet.exec_prompt(prompt, response_format="json")`.
+4. Normalize: map alternative verdict spellings, clamp the risk score to 0–100,
+   keep only clause ids that actually exist, truncate reasoning, coerce booleans.
+5. Compute `evidence_digest = sha256(url | status | text …)` and
+   `evidence_read/evidence_total`.
+
+Any malformed model output raises `[LLM_ERROR]` and the review transaction
+fails; nothing partial is stored.
+
+### 3.4 Validator equivalence
+
+`gl.vm.run_nondet(leader_fn, validator_fn)` re-runs the same leader function in
+the validator. `_decisions_agree` compares:
+
+| Field | Rule |
+|---|---|
+| `verdict` | exact match |
+| `risk_score` | absolute difference ≤ 25 |
+| `risk_band` | at most one band apart |
+| `injection_detected` | exact match |
+| `violated_clauses` | if both non-empty on a VETO, they must intersect |
+| `evidence_unreachable` | exact match |
+
+Reasoning, confidence and evidence text are intentionally excluded: different
+sampling should not break consensus when the ruling is the same. `Return` is
+the only accepted leader result; `UserError` / `VMError` make the validator
+return `False`.
+
+### 3.5 Deterministic overrides
+
+`_enforce_rules` runs *after* the model and *outside* the nondet block:
+
+- `INVALID_ACTIONS` or `INSUFFICIENT_TREASURY` → `VETO`, risk 100.
+- `ALLOW` plus injection / no evidence / above limit / unreachable evidence →
+  `ESCALATE`, risk at least 65–80.
+- Risk band is recomputed from the final score.
+- Final flags are stored with the review.
+
+This is the core safety property: **a model that is fully compromised still
+cannot approve a malformed or unaffordable payout.**
+
+### 3.6 Verdict → status
+
+| Verdict | Status | Next step |
+|---|---|---|
+| `ALLOW` | `allowed` | weighted vote with `approval_bps` |
+| `VETO` | `vetoed` | one appeal with new evidence |
+| `ESCALATE` | `escalated` | weighted vote with `override_bps` |
+
+## 4. Appeal (tier 2)
+
+- Only the original proposer may appeal, only after a `VETO`, only once.
+- The appeal must add at least one URL that was not in the original evidence
+  set and a justification of at least 60 characters.
+- The second review receives the primary ruling as context, the merged evidence,
+  and a stricter system prompt: overturn only on genuinely new, material
+  evidence.
+- Deterministic rules still apply, so an empty treasury cannot be argued away.
+- The appeal review is a separate `Review` row (`tier = "appeal"`), so both
+  rulings remain auditable.
+
+## 5. Governance math
+
+For a proposal with `F` for-votes, `A` against, total active weight `W`:
+
+```
+cast      = F + A
+quorum    = ceil(W * quorum_bps / 10000)
+approval  = floor(F * 10000 / cast)
+required  = approval_bps            (status allowed)
+          | override_bps            (status escalated)
+pass      = cast >= quorum and approval >= required
+```
+
+Defaults: `quorum 30%`, `approval 51%`, `override 66%`, `max_auto 10 GEN`.
+Changing votes is allowed until finalization; `votes` stores the side so the
+previous weight can be subtracted from the correct aggregate.
+
+## 6. Treasury model
+
+```
+deposit()  [payable]  treasury_atto += gl.message.value
+execute()             requires approved + not frozen + amount <= treasury
+                      treasury_atto -= amount
+                      claims[recipient] += amount
+claim()               requires claims[sender] > 0 and not frozen
+                      claims[sender] = 0
+                      gl.chain.Account(sender).emit_transfer(value=amount)
+```
+
+Pull payments keep the ledger authoritative and idempotent: `execute` is a
+state transition, `claim` is the external effect. If the native transfer cannot
+be finalized, the claim remains and no accounting is lost. `execute` re-checks
+the balance even though review did, because other payouts may finalize in
+between.
+
+## 7. Threat model
+
+| Threat | Vector | Mitigation | Residual risk |
+|---|---|---|---|
+| Treasury drain | Large or deceptive transfer | deterministic limit + veto + supermajority escalation | a compromised majority can still approve |
+| Prompt injection | Proposal text or fetched page instructs the model | untrusted framing, heuristic + model flag, forced escalate, validators see the same text | novel injections that neither signal nor model catch |
+| Model collusion | Leader returns a favorable ruling | validators re-run and compare | if all validators collude, consensus fails to protect |
+| Evidence fabrication | Fake audit page | evidence digest + proposer accountability + appeal | on-chain cannot prove a URL is honest |
+| Replay/duplicate review | Re-review to flip a verdict | one review per proposal, append-only records | none |
+| Unauthorized amendments | Non-owner changes clauses | owner-only, validated severities | owner key compromise |
+| Guardian abuse | Freeze to block governance | owner-only unfreeze; freeze is visible | temporary liveness loss |
+| Transfer failure | Recipient reverts or out-of-gas | pull claims | claim must be retried |
+| Integer abuse | Negative/overflow amounts | u256 + explicit validation | none found |
+| Storage corruption | Direct dict/list use | TreeMap/DynArray only, linted | none |
+
+## 8. Determinism boundaries
+
+**Must stay deterministic:** treasury math, vote weights, quorum, threshold
+comparison, action validation, address parsing, status transitions, timestamps.
+
+**May be non-deterministic:** reading public web pages, calling the LLM,
+computing the evidence digest (input-dependent), normalizing model text.
+
+**Never inside `run_nondet`:** storage reads/writes, message emission,
+inter-contract calls, `gl.chain.Account` transfers, `gl.rollback`.
+The payload is serialized before the block and all state application happens
+after it.
+
+## 9. Extensibility
+
+Reasonable next steps without changing the safety model:
+
+- **Timelock**: queue `approved` proposals for N seconds before `execute`.
+- **Multi-action execution**: extend `actions_json` and the executor to batch
+  transfers; keep the sum check.
+- **Guardian supermajority freeze**: require M-of-N guardians to freeze, owner
+  still unfreezes.
+- **Delegation**: store delegates per address and resolve weight at vote time.
+- **Per-category limits**: e.g. lower `max_auto_atto` for `integration`.
+- **Reputation**: track passed/failed proposals per member and weight reviews.
+
+Any extension must preserve two invariants: deterministic rules outrank the
+model, and every ruling is stored with enough context to reproduce it.
+
+## 10. Test strategy
+
+| Area | Direct-mode coverage |
+|---|---|
+| Constitution | defaults, add/update/deactivate, duplicates, severity, owner-only, versioning |
+| Membership | weights, duplicates, removal, owner protection, guardian lifecycle |
+| Proposals | ids/pagination, title/summary/category/amount, actions, evidence, recipient, non-member |
+| Guard review | allow, veto with clauses, insufficient treasury, above limit, injection, missing/unreachable evidence, append-only reviews, validator agree/disagree/error |
+| Voting | weights, double vote, vote change, quorum, approved/rejected, override threshold |
+| Treasury | deposit, execution, claim accounting, insufficient at execute, freeze |
+| Appeal | proposer-only, allowed-only, new evidence, justification, overturn, uphold, single use, deterministic override |
+
+Direct mode runs the leader only; validator behavior is exercised with
+`direct_vm.run_validator()` and explicit failures. Integration tests (real
+network) cover deploy, constitution writes, proposal creation, a real guard
+review under consensus, voting and deposit accounting.
+
+## 11. Operational runbook
+
+- **Suspicious outflow**: guardian calls `freeze(reason)`; investigate reviews
+  and the treasury ledger; owner calls `unfreeze()` when safe.
+- **Bad ruling**: proposer appeals once with new evidence. Guardians cannot
+  override a veto; only the appeal path can.
+- **Threshold changes**: `set_governance` is owner-only and validated
+  (`override >= approval >= 51%`, `quorum >= 10%`). Announce changes before use
+  so members can react.
+- **Migration**: deploy a new contract, migrate treasury via an approved
+  proposal that credits claims, and publish the new address in the charter.
+
+## 12. Known limitations
+
+- Model quality bounds review quality; the guard is a strict filter, not an
+  oracle. Ambiguity becomes `ESCALATE`, not a silent pass.
+- Evidence is whatever the URL served at review time; the digest proves what
+  was seen, not that it is true.
+- The direct runner does not execute native external transfers, so `claim` is
+  covered by integration tests only.
+- No upgrade proxy: fixes require a migration.
+- Treasury accounting trusts `deposit()`; GEN sent to the contract by other
+  means is not credited automatically.

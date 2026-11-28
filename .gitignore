@@ -1,0 +1,14 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.gltest_cache/
+.env
+node_modules/
+.next/
+artifacts/
+*.log
+.DS_Store
+genvm/
+.genvm/
+abi.json
