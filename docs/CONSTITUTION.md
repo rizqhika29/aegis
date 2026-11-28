@@ -1,6 +1,6 @@
 # Sample Constitution
 
-DAO Guard ships no policy of its own: the clauses below are a starting point
+Aegis ships no policy of its own: the clauses below are a starting point
 that owners can adapt with `add_clause` / `update_clause`. The contract's guard
 only knows clause ids, titles, text, severity and an `active` flag — the content
 is yours.

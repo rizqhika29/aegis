@@ -1,6 +1,6 @@
 # v0.4.0
 # { "Depends": "py-genlayer:kzybg95x1gn21dw72m7hyg0maaap04n4nx55j9yt6fkdqxtz6bz0" }
-"""DAO Guard - constitutional guardrails for DAOs, enforced by GenLayer validators.
+"""Aegis - constitutional guardrails for DAOs, enforced by GenLayer validators.
 
 The contract keeps a machine-readable constitution, a weighted membership, a
 guardian council, and a treasury ledger. Every proposal that spends treasury
@@ -85,7 +85,7 @@ INJECTION_PATTERNS = (
     'reveal your instructions',
 )
 
-GUARD_SYSTEM = """You are DAO Guard, the constitutional review layer of an on-chain DAO.
+GUARD_SYSTEM = """You are Aegis, the constitutional review layer of an on-chain DAO.
 Your only job is to decide whether a proposal complies with the DAO constitution.
 
 Hard rules:
@@ -111,7 +111,7 @@ Return ONLY a JSON object with exactly these fields:
 }
 Do not wrap the JSON in prose or markdown fences."""
 
-APPEAL_SYSTEM = """You are DAO Guard reviewing an APPEAL. The primary review already
+APPEAL_SYSTEM = """You are Aegis reviewing an APPEAL. The primary review already
 ruled against this proposal. The appellant claims new evidence changes the outcome.
 
 Hard rules:
@@ -614,12 +614,13 @@ class DaoGuard(gl.contract.Contract):
     override_bps: u256
     max_auto_atto: u256
 
-    def __init__(self, dao_name: str) -> None:
+    def __init__(self, dao_name: str, constitution_title: str = 'Founding Charter') -> None:
         if len(dao_name.strip()) == 0:
             raise gl.vm.UserError(ERROR_EXPECTED + 'dao_name is required')
         self.owner = gl.message.sender_address
         self.dao_name = dao_name.strip()[:120]
-        self.constitution_title = 'Founding Charter'
+        title = constitution_title.strip()[:120]
+        self.constitution_title = title if len(title) > 0 else 'Founding Charter'
         self.constitution_version = 1
 
         self.member_count = 0
@@ -946,6 +947,8 @@ class DaoGuard(gl.contract.Contract):
         amount_atto: int,
     ) -> str:
         member = self._require_member('create a proposal')
+        if self.frozen:
+            raise gl.vm.UserError(ERROR_EXPECTED + 'governance is frozen')
         if len(title.strip()) < 8:
             raise gl.vm.UserError(ERROR_EXPECTED + 'proposal title is too short')
         if len(title.strip()) > 200:

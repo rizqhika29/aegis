@@ -62,7 +62,9 @@ def _deploy(gl_client, default_account, name: str = "Integration Guard DAO"):
     return contract
 
 
-def _transact(gl_client, contract, method: str, args: list, default_account):
+def _transact(
+    gl_client, contract, method: str, args: list, default_account, assert_ok: bool = True
+):
     estimate = gl_client.estimate_transaction_fees_for_write(
         address=contract.address,
         function_name=method,
@@ -72,7 +74,8 @@ def _transact(gl_client, contract, method: str, args: list, default_account):
     receipt = getattr(contract, method)(args=args).transact(
         fees=_fees(estimate), wait_until="finalized"
     )
-    assert tx_execution_succeeded(receipt), f"{method} failed: {receipt}"
+    if assert_ok:
+        assert tx_execution_succeeded(receipt), f"{method} failed: {receipt}"
     return receipt
 
 
@@ -119,8 +122,11 @@ def test_proposal_creation_and_validation(gl_client, default_account):
     actions = json.dumps(
         [{"kind": "transfer", "recipient": default_account.address, "amount_atto": 2 * 10**18}]
     )
-    proposal_id = dao.create_proposal(
-        args=[
+    _transact(
+        gl_client,
+        dao,
+        "create_proposal",
+        [
             "Fund the documentation sprint",
             SUMMARY,
             actions,
@@ -128,9 +134,9 @@ def test_proposal_creation_and_validation(gl_client, default_account):
             "treasury",
             default_account.address,
             2 * 10**18,
-        ]
-    ).transact()
-    assert tx_execution_succeeded(proposal_id)
+        ],
+        default_account,
+    )
 
     proposals = dao.get_proposal_ids(args=[0, 10]).call()
     assert len(proposals) == 1
@@ -145,8 +151,11 @@ def test_guard_review_runs_under_consensus(gl_client, default_account):
     actions = json.dumps(
         [{"kind": "transfer", "recipient": default_account.address, "amount_atto": 10**18}]
     )
-    dao.create_proposal(
-        args=[
+    _transact(
+        gl_client,
+        dao,
+        "create_proposal",
+        [
             "Fund a public documentation sprint",
             SUMMARY,
             actions,
@@ -154,12 +163,20 @@ def test_guard_review_runs_under_consensus(gl_client, default_account):
             "treasury",
             default_account.address,
             10**18,
-        ]
-    ).transact(wait_until="finalized")
+        ],
+        default_account,
+    )
     proposal_id = dao.get_proposal_ids(args=[0, 10]).call()[0]
 
     for attempt in range(MAX_ATTEMPTS):
-        receipt = dao.review_proposal(args=[proposal_id]).transact(wait_until="finalized")
+        receipt = _transact(
+            gl_client,
+            dao,
+            "review_proposal",
+            [proposal_id],
+            default_account,
+            assert_ok=False,
+        )
         if tx_execution_succeeded(receipt):
             break
         if attempt == MAX_ATTEMPTS - 1:
@@ -180,16 +197,21 @@ def test_guard_review_runs_under_consensus(gl_client, default_account):
 
 def test_guardian_freeze_blocks_writes(gl_client, default_account):
     dao = _setup(gl_client, default_account, "Freeze DAO")
-    _transact(gl_client, dao, "add_guardian", [default_account.address], default_account)
+    guardian = "0x" + "22" * 20
+    _transact(gl_client, dao, "add_guardian", [guardian], default_account)
     _transact(gl_client, dao, "freeze", ["suspicious outflow detected"], default_account)
     assert dao.get_stats().call()["frozen"] is True
 
     actions = json.dumps(
         [{"kind": "transfer", "recipient": default_account.address, "amount_atto": 10**18}]
     )
-    with pytest.raises(Exception):
-        dao.create_proposal(
-            args=[
+    blocked = False
+    try:
+        receipt = _transact(
+            gl_client,
+            dao,
+            "create_proposal",
+            [
                 "Blocked while frozen",
                 SUMMARY,
                 actions,
@@ -197,8 +219,14 @@ def test_guardian_freeze_blocks_writes(gl_client, default_account):
                 "treasury",
                 default_account.address,
                 10**18,
-            ]
-        ).transact()
+            ],
+            default_account,
+            assert_ok=False,
+        )
+        blocked = not tx_execution_succeeded(receipt)
+    except Exception:
+        blocked = True
+    assert blocked, "create_proposal must fail while the DAO is frozen"
 
     _transact(gl_client, dao, "unfreeze", [], default_account)
     assert dao.get_stats().call()["frozen"] is False

@@ -1,4 +1,4 @@
-# DAO Guard — Architecture
+# Aegis — Architecture
 
 This document explains how the contract turns a subjective judgment into a
 consensus-critical ruling, where the determinism boundary sits, and what the

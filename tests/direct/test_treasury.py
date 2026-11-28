@@ -72,6 +72,8 @@ def test_frozen_blocks_voting_and_execution(funded_dao, direct_vm, direct_owner,
     funded_dao.vote(proposal_id, True)
     funded_dao.finalize(proposal_id)
 
+    second = open_proposal(funded_dao, direct_vm, direct_owner)
+
     funded_dao.add_guardian(direct_alice.as_hex)
     direct_vm.sender = direct_alice
     funded_dao.freeze("Treasury anomaly under active investigation")
@@ -80,9 +82,14 @@ def test_frozen_blocks_voting_and_execution(funded_dao, direct_vm, direct_owner,
     with direct_vm.expect_revert("treasury is frozen"):
         funded_dao.execute(proposal_id)
 
-    second = open_proposal(funded_dao, direct_vm, direct_owner)
     with direct_vm.expect_revert("governance is frozen"):
         funded_dao.vote(second, True)
+
+
+def test_frozen_blocks_proposal_creation(funded_dao, direct_vm, direct_owner):
+    funded_dao.freeze("Treasury anomaly under active investigation")
+    with direct_vm.expect_revert("governance is frozen"):
+        open_proposal(funded_dao, direct_vm, direct_owner)
 
 
 def test_claim_requires_balance(funded_dao, direct_vm, direct_alice):

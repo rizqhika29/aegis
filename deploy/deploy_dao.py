@@ -51,20 +51,27 @@ def _private_key() -> str:
 
 
 def _receipt_status(receipt: dict) -> str:
-    status = receipt.get("status_name") or receipt.get("status") or ""
-    return str(status).upper()
+    lifecycle = receipt.get("lifecycle")
+    if isinstance(lifecycle, dict) and lifecycle.get("state") == "finalized":
+        outcome = str(lifecycle.get("outcome") or "").upper()
+        return outcome if outcome and outcome != "ACCEPTED" else "FINALIZED"
+    for key in ("status_name", "txExecutionResultName", "tx_execution_result_name"):
+        value = receipt.get(key)
+        if value:
+            return str(value).upper()
+    return ""
 
 
 def main(argv: list[str] | None = None) -> int:
     load_dotenv(ROOT / ".env")
 
-    parser = argparse.ArgumentParser(description="Deploy the DAO Guard contract.")
+    parser = argparse.ArgumentParser(description="Deploy the Aegis DaoGuard contract.")
     parser.add_argument(
         "--network",
         default=os.environ.get("GENLAYER_NETWORK", "localnet"),
         choices=sorted(NETWORKS),
     )
-    parser.add_argument("--name", default="DAO Guard", help="DAO name stored on-chain")
+    parser.add_argument("--name", default="Aegis DAO", help="DAO name stored on-chain")
     parser.add_argument(
         "--title", default="Founding Charter", help="Constitution title stored on-chain"
     )
@@ -75,13 +82,20 @@ def main(argv: list[str] | None = None) -> int:
 
     code = CONTRACT.read_text(encoding="utf-8")
     chain = NETWORKS[args.network]
-    account = create_account(private_key=_private_key())
+    account = create_account(account_private_key=_private_key())
     client = create_client(chain=chain, account=account)
 
+    estimate = client.estimate_transaction_fees()
+    fees = {
+        key: estimate[key]
+        for key in ("distribution", "messageAllocations", "feeValue")
+        if key in estimate
+    }
     tx_hash = client.deploy_contract(
         code=code,
         account=account,
         args=[args.name, args.title],
+        fees=fees,
     )
     receipt = client.wait_for_transaction_receipt(tx_hash, wait_until="finalized")
     status = _receipt_status(receipt)

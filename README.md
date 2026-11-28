@@ -1,9 +1,10 @@
-# DAO Guard
+# Aegis
 
 **A constitutional guardrail layer for DAOs, enforced by GenLayer consensus.**
 
-DAO Guard is an Intelligent Contract that gives a DAO a machine-readable
-constitution, a weighted membership, a guardian council and a treasury ledger.
+Aegis is the product; `DaoGuard` is the Intelligent Contract at its core. It
+gives a DAO a machine-readable constitution, a weighted membership, a guardian
+council and a treasury ledger.
 Every proposal that spends treasury value or changes policy is judged against
 the constitution by a non-deterministic review, and the ruling is stored as an
 append-only audit record with the violated clauses, a risk score, the evidence
@@ -92,6 +93,7 @@ contracts/dao_guard.py          the Intelligent Contract (v0.4 runner)
 tests/direct/                   fast in-memory tests with web/LLM mocks
 tests/integration/              consensus tests against a real network
 deploy/deploy_dao.py            deploy from the CLI with genlayer-py
+scripts/                        localnet, integration and devnet helpers
 docs/ARCHITECTURE.md            design, storage layout, threat model
 docs/CONSTITUTION.md            sample charter and governance parameters
 .claude/skills/                 vendored GenLayer skills (contracts, lint, tests)
@@ -117,16 +119,40 @@ pytest tests/direct -q
 Direct mode needs the GenVM bundle once (~310 MB, cached under
 `~\.cache\gltest-direct`). Pinning `GENVM_VERSION` keeps runs reproducible.
 
-## Integration tests
+## Networks
 
-```bash
-gltest tests/integration -v -s --network localnet
-gltest tests/integration -v -s --network studionet
+| Network | Endpoint | Setup |
+|---|---|---|
+| `localnet` | `http://127.0.0.1:4000/api` | GenLayer simulator via Docker Desktop + WSL2 |
+| `studionet` | `https://studio.genlayer.com/api` | public, no local install; every tx carries quoted fees |
+| `testnet_bradbury` | public testnet | funded account key in `.env` |
+
+### Localnet
+
+The GenLayer simulator is a docker compose stack, so it needs Docker Desktop
+with the WSL2 backend. Once Docker is installed and running:
+
+```powershell
+python scripts/localnet.py start        # genlayer up --headless, waits for RPC
+python scripts/localnet.py status
+python scripts/localnet.py integration --network localnet
+python scripts/localnet.py stop
 ```
 
-Studio networks charge fees; the test module quotes them through
-`estimate_transaction_fees` before every deploy/write and asserts
-`tx_execution_succeeded` on each receipt.
+Use `--reset-db` for a clean chain and `--validators 5` (default) to change
+the validator count.
+
+### Studio and testnet
+
+```powershell
+python scripts/localnet.py integration --network studionet
+python scripts/localnet.py integration --network testnet_bradbury
+```
+
+Studio networks charge fees. The integration module quotes them through
+`estimate_transaction_fees` before every deploy/write, passes them on the
+transaction, and asserts `tx_execution_succeeded` on each receipt. A 0 GEN
+balance is enough because the fee deposit is refunded from the transaction.
 
 ## Deploy
 
@@ -148,7 +174,7 @@ already correct for Studio and Testnet Bradbury Phase 3.
 | Prompt injection in proposal/evidence | heuristic signals, model flag, forced `ESCALATE`, untrusted-data framing |
 | Reviewer disagreement | validators compare verdict, risk band, clause overlap, injection flag |
 | Silent rule bypass | deterministic overrides always applied after the model returns |
-| Unauthorized spending | weighted vote + quorum + threshold, guardian freeze |
+| Unauthorized spending | weighted vote + quorum + threshold, guardian freeze (halts proposal creation, voting and execution) |
 | Failed native transfer | pull-payment claims; no push transfer in `execute` |
 | Evidence tampering after the fact | sha256 evidence digest stored per review |
 
@@ -157,6 +183,9 @@ the reasoning behind each boundary.
 
 ## Status
 
-Tested in direct mode with mocked web/LLM (81 tests) and linted with
-`genvm-lint` against the pinned v0.4 runner. Integration tests require a
-running network.
+Tested in direct mode with mocked web/LLM (82 tests) and linted/validated with
+`genvm-lint` against the pinned v0.4 runner. The five consensus tests in
+`tests/integration` deploy the contract, write state, vote and run a real
+web/LLM guard review; all five pass on GenLayer's Studio network. Localnet
+remains the recommended dev loop once Docker Desktop is available (see
+[Networks](#networks)).

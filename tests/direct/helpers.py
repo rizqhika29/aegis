@@ -1,4 +1,4 @@
-"""Shared helpers for DAO Guard direct-mode tests."""
+"""Shared helpers for Aegis direct-mode tests."""
 
 import json
 

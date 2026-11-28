@@ -1,4 +1,4 @@
-"""Fixtures for DAO Guard direct-mode tests."""
+"""Fixtures for Aegis direct-mode tests."""
 
 import pytest
 
