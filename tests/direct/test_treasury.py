@@ -105,3 +105,75 @@ def test_claim_is_tracked_per_address(funded_dao, direct_vm, direct_owner, direc
     funded_dao.execute(proposal_id)
     assert funded_dao.get_claim(direct_owner.as_hex) == 5 * GEN
     assert funded_dao.get_claim(direct_alice.as_hex) == 0
+
+def _execute_payout(dao, vm, sender):
+    proposal_id = open_proposal(dao, vm, sender)
+    dao.vote(proposal_id, True)
+    dao.finalize(proposal_id)
+    dao.execute(proposal_id)
+    return proposal_id
+
+
+def test_claim_recovery_restores_bounced_transfer(funded_dao, direct_vm, direct_owner):
+    _execute_payout(funded_dao, direct_vm, direct_owner)
+    funded_dao.claim()
+    direct_vm.deal(direct_vm._contract_address, 100 * GEN)
+
+    funded_dao.request_claim_recovery(
+        direct_owner.as_hex,
+        "Native transfer bounced back: recipient account rejected the value.",
+    )
+    funded_dao.confirm_claim_recovery(direct_owner.as_hex)
+
+    assert funded_dao.get_claim(direct_owner.as_hex) == 5 * GEN
+    state = funded_dao.get_claim_recovery(direct_owner.as_hex)
+    assert state["claims_outstanding_atto"] == 5 * GEN
+    assert state["last_claim_atto"] == 0
+    assert state["recovery_request"] == {}
+    assert state["surplus_atto"] == 0
+
+
+def test_claim_recovery_needs_unaccounted_balance(funded_dao, direct_vm, direct_owner):
+    _execute_payout(funded_dao, direct_vm, direct_owner)
+    direct_vm.deal(direct_vm._contract_address, 100 * GEN)
+    funded_dao.claim()
+    direct_vm.deal(direct_vm._contract_address, 95 * GEN)
+    reason = "Native transfer bounced back: recipient account rejected the value."
+
+    with direct_vm.expect_revert("no unaccounted balance"):
+        funded_dao.request_claim_recovery(direct_owner.as_hex, reason)
+
+    direct_vm.deal(direct_vm._contract_address, 99 * GEN)
+    with direct_vm.expect_revert("no unaccounted balance"):
+        funded_dao.request_claim_recovery(direct_owner.as_hex, reason)
+
+
+def test_claim_recovery_requires_both_roles(
+    funded_dao, direct_vm, direct_owner, direct_bob
+):
+    _execute_payout(funded_dao, direct_vm, direct_owner)
+    funded_dao.claim()
+    direct_vm.deal(direct_vm._contract_address, 100 * GEN)
+    reason = "Native transfer bounced back: recipient account rejected the value."
+
+    direct_vm.sender = direct_bob
+    with direct_vm.expect_revert("only the owner"):
+        funded_dao.request_claim_recovery(direct_owner.as_hex, reason)
+
+    direct_vm.sender = direct_owner
+    funded_dao.request_claim_recovery(direct_owner.as_hex, reason)
+    direct_vm.sender = direct_bob
+    with direct_vm.expect_revert("only a guardian"):
+        funded_dao.confirm_claim_recovery(direct_owner.as_hex)
+
+
+def test_claim_recovery_cannot_replay(funded_dao, direct_vm, direct_owner):
+    _execute_payout(funded_dao, direct_vm, direct_owner)
+    funded_dao.claim()
+    direct_vm.deal(direct_vm._contract_address, 100 * GEN)
+    reason = "Native transfer bounced back: recipient account rejected the value."
+    funded_dao.request_claim_recovery(direct_owner.as_hex, reason)
+    funded_dao.confirm_claim_recovery(direct_owner.as_hex)
+
+    with direct_vm.expect_revert("no recorded claim"):
+        funded_dao.request_claim_recovery(direct_owner.as_hex, reason)

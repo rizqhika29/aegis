@@ -84,6 +84,8 @@ def test_set_governance_validation(dao, direct_vm):
         dao.set_governance(3000, 4000, 6600, 10)
     with direct_vm.expect_revert("override must be"):
         dao.set_governance(3000, 6600, 6000, 10)
+    with direct_vm.expect_revert("max_auto_atto must be"):
+        dao.set_governance(3000, 5100, 6600, 100 * 10**18 + 1)
 
     dao.set_governance(4000, 6000, 7500, 20)
     stats = dao.get_stats()

@@ -4,6 +4,8 @@ import json
 
 from helpers import (
     AUDIT_BODY,
+    AUDIT_BODY_V2,
+    EVIDENCE_URL,
     GEN,
     PRIMARY_PROMPT,
     SUMMARY,
@@ -195,3 +197,55 @@ def test_validator_rejects_injection_mismatch(funded_dao, direct_vm, direct_owne
     direct_vm.clear_mocks()
     mock_review(direct_vm, "ALLOW", 10, injection=True)
     assert direct_vm.run_validator() is False
+
+
+def test_review_binds_fetched_evidence_manifest(funded_dao, direct_vm, direct_owner):
+    proposal_id = make_proposal(funded_dao, direct_vm, direct_owner)
+    mock_review(direct_vm, "ALLOW", 10)
+    review_id = funded_dao.review_proposal(proposal_id)
+
+    manifest = funded_dao.get_review(review_id)["evidence_manifest"]
+    assert [entry["url"] for entry in manifest] == [EVIDENCE_URL]
+    assert manifest[0]["status"] == 200
+    assert len(manifest[0]["sha256"]) == 64
+    assert manifest[0]["chars"] == len(AUDIT_BODY)
+
+
+def test_validator_rejects_mutated_evidence_body(funded_dao, direct_vm, direct_owner):
+    proposal_id = make_proposal(funded_dao, direct_vm, direct_owner)
+    mock_review(direct_vm, "ALLOW", 10)
+    funded_dao.review_proposal(proposal_id)
+
+    direct_vm.clear_mocks()
+    mock_review(direct_vm, "ALLOW", 10, body=AUDIT_BODY_V2)
+    assert direct_vm.run_validator() is False
+
+
+def test_validator_rejects_extra_veto_clause(funded_dao, direct_vm, direct_owner):
+    proposal_id = make_proposal(funded_dao, direct_vm, direct_owner)
+    mock_review(direct_vm, "VETO", 90, ["C1"])
+    funded_dao.review_proposal(proposal_id)
+
+    direct_vm.clear_mocks()
+    mock_review(direct_vm, "VETO", 90, ["C1", "C2"])
+    assert direct_vm.run_validator() is False
+
+
+def test_non_proposer_member_cannot_trigger_review(
+    funded_dao, direct_vm, direct_owner, direct_alice, direct_bob
+):
+    direct_vm.sender = direct_owner
+    funded_dao.add_member(direct_alice.as_hex, 1)
+    funded_dao.add_member(direct_bob.as_hex, 1)
+
+    proposal_id = make_proposal(funded_dao, direct_vm, direct_alice)
+    mock_review(direct_vm, "ALLOW", 10)
+    direct_vm.sender = direct_bob
+    with direct_vm.expect_revert("only the proposer or a guardian"):
+        funded_dao.review_proposal(proposal_id)
+
+    direct_vm.sender = direct_owner
+    funded_dao.add_guardian(direct_bob.as_hex)
+    direct_vm.sender = direct_bob
+    review_id = funded_dao.review_proposal(proposal_id)
+    assert funded_dao.get_review(review_id)["reviewer"] == direct_bob.as_hex

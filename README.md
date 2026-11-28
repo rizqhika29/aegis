@@ -32,12 +32,12 @@ interest, is the proposal trying to prompt-inject its reviewer? That judgment is
 subjective, so it cannot live in a deterministic EVM contract.
 
 GenLayer makes the judgment itself consensus-critical. The leader fetches public
-evidence, asks the model for a structured ruling, and validators independently
-re-run the same work and compare only the stable fields (verdict, risk band,
-violated clause overlap, injection flag). Prose is allowed to differ; the ruling
-is not. Everything that *can* be deterministic — treasury limits, action shape,
-zero recipients, quorum math, who may veto — stays deterministic and outranks
-the model.
+evidence, asks the model for a structured ruling, and every validator re-fetches
+the same URLs and must reproduce the leader's verdict, its exact violated-clause
+set, and a per-URL sha256 manifest of the bytes it saw. Prose may differ; the
+evidence and the ruling may not. Everything that *can* be deterministic —
+treasury limits, action shape, zero recipients, quorum math, who may veto —
+stays deterministic and outranks the model.
 
 ## Guard design
 
@@ -49,12 +49,16 @@ the model.
 3. **Nothing auto-passes on suspicion.** An escalated proposal needs the higher
    `override_bps` supermajority; a vetoed proposal can only be revived by one
    appeal that brings genuinely new evidence.
-4. **Pull payments.** `execute` debits the treasury and credits the
-   beneficiary's claim; `claim` performs the native transfer. A failed transfer
-   can never strand or double-spend funds.
+4. **Pull payments with bounce recovery.** `execute` debits the treasury and
+   credits the beneficiary's claim; `claim` performs the native transfer. A
+   bounced transfer leaves the value in the contract, so the owner can request
+   and a guardian can confirm a re-credit of that exact claim — capped by the
+   unaccounted native balance (treasury and outstanding claims are untouchable),
+   so recovery cannot pretend a delivered payout was never paid out.
 5. **Append-only audit.** Reviews are never overwritten. Each one stores the
-   evidence digest (sha256 of URL + status + extracted text) so the ruling can
-   be checked against what the reviewer actually saw.
+   aggregate evidence digest and a per-URL manifest (URL, status, sha256 of the
+   normalized body) so the ruling can be checked against exactly what was
+   fetched, link by link.
 6. **Freeze switch.** Any guardian can freeze voting, execution and claims; only
    the owner can unfreeze.
 
@@ -65,12 +69,14 @@ the model.
 | `deposit()` | payable write | anyone | fund the treasury |
 | `claim()` | write | beneficiary | withdraw an executed payout |
 | `add_clause / update_clause / set_clause_active` | write | owner | amend the constitution |
-| `set_governance(quorum, approval, override, max_auto)` | write | owner | tune thresholds |
+| `set_governance(quorum, approval, override, max_auto)` | write | owner | tune thresholds inside hard caps (quorum >= 20%, max_auto <= 100 GEN) |
 | `add_member / remove_member` | write | owner | manage weighted membership |
 | `add_guardian / remove_guardian` | write | owner | manage the guardian council |
 | `create_proposal(...)` | write | member | submit a treasury/policy proposal |
-| `review_proposal(id)` | write | member | run the guard review (once) |
+| `review_proposal(id)` | write | proposer or guardian | run the guard review (once) |
 | `appeal(id, new_evidence, justification)` | write | proposer | one appeal after a veto |
+| `request_claim_recovery(account, reason)` | write | owner | record a bounced claim for recovery |
+| `confirm_claim_recovery(account)` | write | guardian | re-credit the recorded claim |
 | `vote(id, support)` | write | member | weighted vote, changeable |
 | `finalize(id)` | write | anyone | check quorum + approval threshold |
 | `execute(id)` | write | anyone | credit an approved payout |
@@ -172,20 +178,31 @@ already correct for Studio and Testnet Bradbury Phase 3.
 | Malformed or deceptive actions | deterministic action validation + `INVALID_ACTIONS` veto |
 | Treasury overdraw | deterministic `INSUFFICIENT_TREASURY` veto + double-check at execute |
 | Prompt injection in proposal/evidence | heuristic signals, model flag, forced `ESCALATE`, untrusted-data framing |
-| Reviewer disagreement | validators compare verdict, risk band, clause overlap, injection flag |
+| Reviewer disagreement | validators re-fetch every URL and compare verdict, exact clause set, evidence digest and per-URL manifest |
+| Unauthorized review trigger | nondeterministic review is restricted to the proposer or a guardian |
+| Evidence mutation | per-URL sha256 manifest must reproduce across validators; a swapped page fails consensus |
 | Silent rule bypass | deterministic overrides always applied after the model returns |
 | Unauthorized spending | weighted vote + quorum + threshold, guardian freeze (halts proposal creation, voting and execution) |
-| Failed native transfer | pull-payment claims; no push transfer in `execute` |
-| Evidence tampering after the fact | sha256 evidence digest stored per review |
+| Failed native transfer | pull-payment claims; bounced value is recoverable through a two-step, surplus-capped re-credit |
+| Evidence tampering after the fact | aggregate digest and per-URL manifest stored per review |
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full threat model and
 the reasoning behind each boundary.
 
 ## Status
 
-Tested in direct mode with mocked web/LLM (82 tests) and linted/validated with
+Tested in direct mode with mocked web/LLM (90 tests) and linted/validated with
 `genvm-lint` against the pinned v0.4 runner. The five consensus tests in
 `tests/integration` deploy the contract, write state, vote and run a real
 web/LLM guard review; all five pass on GenLayer's Studio network. Localnet
 remains the recommended dev loop once Docker Desktop is available (see
 [Networks](#networks)).
+
+**Trust model.** The guard limits what the *model* and the *numbers* can do; it
+does not make one key trustworthy. A DAO with a single member is centralized by
+construction: that member meets quorum alone and can pass any proposal the guard
+does not veto. Deploy with at least three independent members, keep the guardian
+separate from the proposer, and treat `max_auto_atto` (hard-capped at 100 GEN)
+as the blast radius for a single bad review. This repository ships the contract
+and tooling only; there is no frontend to confuse accepted with finalized
+transactions.

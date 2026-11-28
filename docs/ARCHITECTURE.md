@@ -36,6 +36,8 @@ review_count: u256                    latest_review: TreeMap[str, str]
 votes: TreeMap[str, bool]             # key: "<proposal_id>|<address hex>"
 
 treasury_atto: u256                   claims: TreeMap[Address, u256]
+claims_outstanding: u256              claim_records: TreeMap[Address, str]
+recovery_requests: TreeMap[Address, str]
 frozen: bool                          freeze_reason: str
 quorum_bps / approval_bps / override_bps / max_auto_atto: u256
 ```
@@ -73,6 +75,13 @@ Only the active clauses (max 24) enter the prompt. The snapshot is stored as a
 string before `run_nondet`, so neither leader nor validators can read mutable
 storage inside the non-deterministic block.
 
+The review is triggered by the proposer or a guardian, never by an unrelated
+member: the nondeterministic call consumes fees and writes the proposal's
+verdict, so the set of accounts that can start it is part of the trust boundary.
+Review output is keyed by a fresh `review_id`, and `latest_review` is updated
+only after the review is stored, so concurrent proposals cannot overwrite each
+other's record.
+
 ### 3.2 Deterministic pre-checks
 
 | Flag | Condition | Effect |
@@ -98,8 +107,9 @@ storage inside the non-deterministic block.
 3. `gl.nondet.exec_prompt(prompt, response_format="json")`.
 4. Normalize: map alternative verdict spellings, clamp the risk score to 0–100,
    keep only clause ids that actually exist, truncate reasoning, coerce booleans.
-5. Compute `evidence_digest = sha256(url | status | text …)` and
-   `evidence_read/evidence_total`.
+5. Compute `evidence_digest = sha256(url | status | text …)`, a per-URL
+   `evidence_manifest` (URL, status, sha256 of the normalized body, char count)
+   and `evidence_read/evidence_total`.
 
 Any malformed model output raises `[LLM_ERROR]` and the review transaction
 fails; nothing partial is stored.
@@ -112,16 +122,22 @@ the validator. `_decisions_agree` compares:
 | Field | Rule |
 |---|---|
 | `verdict` | exact match |
+| `evidence_digest` | exact match |
+| `evidence_manifest` | exact match, URL by URL |
+| `evidence_read` / `evidence_total` | exact match |
 | `risk_score` | absolute difference ≤ 25 |
 | `risk_band` | at most one band apart |
 | `injection_detected` | exact match |
-| `violated_clauses` | if both non-empty on a VETO, they must intersect |
+| `violated_clauses` | exact set match on a VETO |
 | `evidence_unreachable` | exact match |
 
-Reasoning, confidence and evidence text are intentionally excluded: different
-sampling should not break consensus when the ruling is the same. `Return` is
-the only accepted leader result; `UserError` / `VMError` make the validator
-return `False`.
+Every validator re-fetches the submitted URLs itself, so a mutable or
+truncated page cannot be quoted by the leader and accepted by everyone else:
+the per-URL hashes must reproduce. Reasoning, confidence and the raw evidence
+text stay excluded because they do not steer the ruling; the digest and
+manifest prove *which* bytes the ruling was based on. `Return` is the only
+accepted leader result; `UserError` / `VMError` make the validator return
+`False`.
 
 ### 3.5 Deterministic overrides
 
@@ -149,9 +165,11 @@ cannot approve a malformed or unaffordable payout.**
 - Only the original proposer may appeal, only after a `VETO`, only once.
 - The appeal must add at least one URL that was not in the original evidence
   set and a justification of at least 60 characters.
-- The second review receives the primary ruling as context, the merged evidence,
-  and a stricter system prompt: overturn only on genuinely new, material
-  evidence.
+- The second review receives the primary *structured* ruling (verdict, risk,
+  clauses, evidence digest) as context, the merged evidence, and a stricter
+  system prompt: overturn only on genuinely new, material evidence. The primary
+  rationale is deliberately not forwarded: prose is not consensus-bound, so it
+  must not steer the second ruling.
 - Deterministic rules still apply, so an empty treasury cannot be argued away.
 - The appeal review is a separate `Review` row (`tier = "appeal"`), so both
   rulings remain auditable.
@@ -170,7 +188,8 @@ pass      = cast >= quorum and approval >= required
 ```
 
 Defaults: `quorum 30%`, `approval 51%`, `override 66%`, `max_auto 10 GEN`.
-Changing votes is allowed until finalization; `votes` stores the side so the
+Hard caps: `quorum >= 20%`, `approval >= 51%`, `override >= approval`,
+`max_auto <= 100 GEN`. Changing votes is allowed until finalization; `votes` stores the side so the
 previous weight can be subtracted from the correct aggregate.
 
 ## 6. Treasury model
@@ -181,13 +200,29 @@ execute()             requires approved + not frozen + amount <= treasury
                       treasury_atto -= amount
                       claims[recipient] += amount
 claim()               requires claims[sender] > 0 and not frozen
-                      claims[sender] = 0
+                      claims[sender] = 0, claims_outstanding -= amount
+                      claim_records[sender] = {amount, claimed_at}
                       gl.chain.Account(sender).emit_transfer(value=amount)
+request_claim_recovery(account, reason)   owner, needs surplus >= recorded claim
+confirm_claim_recovery(account)           guardian, re-credits the exact claim
 ```
 
 Pull payments keep the ledger authoritative and idempotent: `execute` is a
-state transition, `claim` is the external effect. If the native transfer cannot
-be finalized, the claim remains and no accounting is lost. `execute` re-checks
+state transition, `claim` is the external effect. A claim that is emitted but
+later bounces leaves the value in the contract while the entitlement is gone,
+so the contract keeps a per-address `claim_record`. Recovery is deliberately
+two-step (owner requests, guardian confirms) and capped by the *unaccounted*
+native balance:
+
+```
+surplus = native_balance - treasury_atto - claims_outstanding
+```
+
+A delivered claim leaves no surplus of its own, so it cannot be re-credited
+unless unrelated value arrives unaccounted; a bounced one leaves exactly its
+value behind and can be restored once. The two roles and the record are the
+trusted boundary: a colluding owner and guardian could still divert stray GEN
+that was never credited to the treasury. `execute` re-checks
 the balance even though review did, because other payouts may finalize in
 between.
 
@@ -199,10 +234,12 @@ between.
 | Prompt injection | Proposal text or fetched page instructs the model | untrusted framing, heuristic + model flag, forced escalate, validators see the same text | novel injections that neither signal nor model catch |
 | Model collusion | Leader returns a favorable ruling | validators re-run and compare | if all validators collude, consensus fails to protect |
 | Evidence fabrication | Fake audit page | evidence digest + proposer accountability + appeal | on-chain cannot prove a URL is honest |
+| Evidence mutation | Swap page content between leader and validators | each validator re-fetches and must reproduce the per-URL manifest/digest | both sides could be served the same poisoned page |
 | Replay/duplicate review | Re-review to flip a verdict | one review per proposal, append-only records | none |
+| Unauthorized review trigger | Any member burns fees or re-starts a review | proposer or guardian only, once per proposal | proposer key loss is covered by the guardian |
 | Unauthorized amendments | Non-owner changes clauses | owner-only, validated severities | owner key compromise |
 | Guardian abuse | Freeze to block governance | owner-only unfreeze; freeze is visible | temporary liveness loss |
-| Transfer failure | Recipient reverts or out-of-gas | pull claims | claim must be retried |
+| Transfer failure | Recipient reverts or out-of-gas | pull claims, per-address claim record, two-step surplus-capped recovery | recovery needs both owner and guardian |
 | Integer abuse | Negative/overflow amounts | u256 + explicit validation | none found |
 | Storage corruption | Direct dict/list use | TreeMap/DynArray only, linted | none |
 
@@ -242,9 +279,9 @@ model, and every ruling is stored with enough context to reproduce it.
 | Constitution | defaults, add/update/deactivate, duplicates, severity, owner-only, versioning |
 | Membership | weights, duplicates, removal, owner protection, guardian lifecycle |
 | Proposals | ids/pagination, title/summary/category/amount, actions, evidence, recipient, non-member |
-| Guard review | allow, veto with clauses, insufficient treasury, above limit, injection, missing/unreachable evidence, append-only reviews, validator agree/disagree/error |
+| Guard review | allow, veto with clauses, insufficient treasury, above limit, injection, missing/unreachable evidence, append-only reviews, validator agree/disagree/error, evidence-manifest binding, mutated-body rejection, exact veto-set match, review caller authorization |
 | Voting | weights, double vote, vote change, quorum, approved/rejected, override threshold |
-| Treasury | deposit, execution, claim accounting, insufficient at execute, freeze |
+| Treasury | deposit, execution, claim accounting, claim records, bounce recovery (both roles, surplus requirement, replay rejection), insufficient at execute, freeze |
 | Appeal | proposer-only, allowed-only, new evidence, justification, overturn, uphold, single use, deterministic override |
 
 Direct mode runs the leader only; validator behavior is exercised with
@@ -258,9 +295,14 @@ review under consensus, voting and deposit accounting.
   and the treasury ledger; owner calls `unfreeze()` when safe.
 - **Bad ruling**: proposer appeals once with new evidence. Guardians cannot
   override a veto; only the appeal path can.
-- **Threshold changes**: `set_governance` is owner-only and validated
-  (`override >= approval >= 51%`, `quorum >= 10%`). Announce changes before use
-  so members can react.
+- **Threshold changes**: `set_governance` is owner-only and hard-capped
+  (`override >= approval >= 51%`, `quorum >= 20%`, `max_auto_atto <= 100 GEN`).
+  The caps are constants, not policy: an owner cannot raise the auto-approval
+  ceiling or lower quorum past them. Announce changes before use so members can
+  react.
+- **Bounced claim**: read `get_claim_recovery(account)`; when
+  `surplus_atto >= last_claim_atto`, the owner requests recovery and a guardian
+  confirms it. Delivered claims leave no surplus and cannot be re-credited.
 - **Migration**: deploy a new contract, migrate treasury via an approved
   proposal that credits claims, and publish the new address in the charter.
 
@@ -270,8 +312,15 @@ review under consensus, voting and deposit accounting.
   oracle. Ambiguity becomes `ESCALATE`, not a silent pass.
 - Evidence is whatever the URL served at review time; the digest proves what
   was seen, not that it is true.
-- The direct runner does not execute native external transfers, so `claim` is
-  covered by integration tests only.
+- The direct runner models claim accounting and the recovery state machine but
+  does not deliver native value; `claim` transfers only on finalized network
+  execution.
+- Claims are pull-based and single-shot: a bounce is recoverable only while the
+  returned value is visible as surplus and before the claim record is reused.
+- A DAO with one member is centralized by construction. The guard bounds model
+  error and treasury arithmetic; it does not make a single key trustworthy.
+  Deploy with at least three independent members and a guardian that is not the
+  proposer.
 - No upgrade proxy: fixes require a migration.
 - Treasury accounting trusts `deposit()`; GEN sent to the contract by other
   means is not credited automatically.

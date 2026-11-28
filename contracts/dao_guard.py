@@ -60,7 +60,10 @@ MAX_EVIDENCE_CHARS = 2500
 MAX_CLAUSES_IN_PROMPT = 24
 MAX_SUMMARY_CHARS = 4000
 MAX_REASONING_CHARS = 900
+MAX_EVIDENCE_MANIFEST_CHARS = 4000
 BPS = 10000
+HARD_MAX_AUTO_ATTO = 100 * 10**18
+MIN_QUORUM_BPS = 2000
 
 # Phrases that almost never appear in honest proposals. They do not veto on
 # their own: they are a signal for the model and force an ESCALATE when the
@@ -181,6 +184,7 @@ class Review:
     violated_json: str
     reasoning: str
     evidence_digest: str
+    evidence_manifest: str
     flags_json: str
     injection_detected: bool
     reviewer: Address
@@ -415,6 +419,20 @@ def _evidence_digest(documents: tuple) -> str:
     return hasher.hexdigest()
 
 
+def _evidence_manifest(documents: tuple) -> str:
+    """Per-URL provenance: the exact submitted URL, status and content hash."""
+    manifest = []
+    for document in documents:
+        text = str(document.get('text', ''))
+        manifest.append({
+            'url': str(document.get('url', '')),
+            'status': int(document.get('status', 0)),
+            'sha256': hashlib.sha256(text.encode('utf-8')).hexdigest(),
+            'chars': len(text),
+        })
+    return json.dumps(manifest, sort_keys=True)
+
+
 def _build_prompt(payload: dict, documents: tuple, tier: str) -> str:
     proposal = payload['proposal']
     header = GUARD_SYSTEM if tier == 'primary' else APPEAL_SYSTEM
@@ -494,6 +512,7 @@ def _leader_review(payload_json: str, tier: str) -> dict:
     raw = gl.nondet.exec_prompt(prompt, response_format='json')
     decision = _normalize_decision(raw, [clause['id'] for clause in payload['clauses']])
     decision['evidence_digest'] = _evidence_digest(documents)
+    decision['evidence_manifest'] = _evidence_manifest(documents)
     fetched = 0
     for document in documents:
         if document['status'] >= 200 and document['status'] < 400 and document['text'] != '':
@@ -505,11 +524,23 @@ def _leader_review(payload_json: str, tier: str) -> dict:
 
 
 def _decisions_agree(leader, validator_result: dict) -> bool:
-    """Compare only stable fields: prose and evidence text are allowed to vary."""
+    """Bind the binding fields: verdict, clauses, and the exact fetched evidence.
+
+    Validators re-fetch every submitted URL and must reproduce the leader's
+    per-URL manifest and aggregate digest. Prose may vary; evidence may not.
+    """
     if not isinstance(leader, dict):
         return False
     try:
         if leader['verdict'] != validator_result['verdict']:
+            return False
+        if str(leader.get('evidence_digest', '')) != str(validator_result.get('evidence_digest', '')):
+            return False
+        if str(leader.get('evidence_manifest', '')) != str(validator_result.get('evidence_manifest', '')):
+            return False
+        if int(leader.get('evidence_read', -1)) != int(validator_result.get('evidence_read', -1)):
+            return False
+        if int(leader.get('evidence_total', -1)) != int(validator_result.get('evidence_total', -1)):
             return False
         if abs(int(leader['risk_score']) - int(validator_result['risk_score'])) > 25:
             return False
@@ -520,11 +551,8 @@ def _decisions_agree(leader, validator_result: dict) -> bool:
         if bool(leader.get('evidence_unreachable')) != bool(validator_result.get('evidence_unreachable')):
             return False
         if leader['verdict'] == VERDICT_VETO:
-            leader_clauses = set(leader['violated_clauses'])
-            validator_clauses = set(validator_result['violated_clauses'])
-            if len(leader_clauses) > 0 and len(validator_clauses) > 0:
-                if len(leader_clauses & validator_clauses) == 0:
-                    return False
+            if set(leader['violated_clauses']) != set(validator_result['violated_clauses']):
+                return False
     except (KeyError, TypeError, ValueError):
         return False
     return True
@@ -606,6 +634,9 @@ class DaoGuard(gl.contract.Contract):
 
     treasury_atto: u256
     claims: TreeMap[Address, u256]
+    claims_outstanding: u256
+    claim_records: TreeMap[Address, str]
+    recovery_requests: TreeMap[Address, str]
 
     frozen: bool
     freeze_reason: str
@@ -640,6 +671,7 @@ class DaoGuard(gl.contract.Contract):
         self.review_count = 0
 
         self.treasury_atto = 0
+        self.claims_outstanding = 0
 
         self.frozen = False
         self.freeze_reason = ''
@@ -667,6 +699,14 @@ class DaoGuard(gl.contract.Contract):
         if member is None or not member.active:
             raise gl.vm.UserError(ERROR_EXPECTED + 'only an active member may ' + action)
         return member
+
+    def _surplus_atto(self) -> int:
+        """Native balance minus every internal obligation. -1 when unreadable."""
+        try:
+            balance = int(gl.chain.Account(gl.message.contract_address).balance)
+        except Exception:
+            return -1
+        return balance - int(self.treasury_atto) - int(self.claims_outstanding)
 
     def _get_proposal(self, proposal_id: str) -> Proposal:
         proposal = self.proposals.get(proposal_id)
@@ -734,7 +774,7 @@ class DaoGuard(gl.contract.Contract):
                     'verdict': prior.verdict,
                     'risk_score': int(prior.risk_score),
                     'violated_clauses': json.loads(prior.violated_json),
-                    'reasoning': prior.reasoning,
+                    'evidence_digest': prior.evidence_digest,
                 }
         return payload
 
@@ -745,6 +785,7 @@ class DaoGuard(gl.contract.Contract):
         tier: str,
         reviewer: Address,
         evidence_digest: str,
+        evidence_manifest: str,
     ) -> str:
         review_id = 'R' + str(int(self.review_count))
         review = Review(
@@ -757,6 +798,7 @@ class DaoGuard(gl.contract.Contract):
             violated_json=json.dumps(decision['violated_clauses'], sort_keys=True),
             reasoning=decision['reasoning'][:MAX_REASONING_CHARS],
             evidence_digest=evidence_digest,
+            evidence_manifest=evidence_manifest[:MAX_EVIDENCE_MANIFEST_CHARS],
             flags_json=json.dumps(decision['flags'], sort_keys=True),
             injection_detected=bool(decision['injection_detected']),
             reviewer=reviewer,
@@ -826,14 +868,18 @@ class DaoGuard(gl.contract.Contract):
         max_auto_atto: int,
     ) -> None:
         self._require_owner('change governance parameters')
-        if quorum_bps < 1000 or quorum_bps > 10000:
-            raise gl.vm.UserError(ERROR_EXPECTED + 'quorum must be between 1000 and 10000 bps')
+        if quorum_bps < MIN_QUORUM_BPS or quorum_bps > 10000:
+            raise gl.vm.UserError(
+                ERROR_EXPECTED + 'quorum must be between 2000 and 10000 bps'
+            )
         if approval_bps < 5100 or approval_bps > 10000:
             raise gl.vm.UserError(ERROR_EXPECTED + 'approval must be between 5100 and 10000 bps')
         if override_bps < approval_bps or override_bps > 10000:
             raise gl.vm.UserError(ERROR_EXPECTED + 'override must be between approval and 10000 bps')
-        if max_auto_atto < 0:
-            raise gl.vm.UserError(ERROR_EXPECTED + 'max_auto_atto must not be negative')
+        if max_auto_atto < 0 or max_auto_atto > HARD_MAX_AUTO_ATTO:
+            raise gl.vm.UserError(
+                ERROR_EXPECTED + 'max_auto_atto must be between 0 and 100 GEN'
+            )
         self.quorum_bps = quorum_bps
         self.approval_bps = approval_bps
         self.override_bps = override_bps
@@ -913,7 +959,74 @@ class DaoGuard(gl.contract.Contract):
         if self.frozen:
             raise gl.vm.UserError(ERROR_EXPECTED + 'treasury is frozen')
         self.claims[sender] = 0
+        self.claims_outstanding = u256(int(self.claims_outstanding) - amount)
+        self.claim_records[sender] = json.dumps({
+            'amount': amount,
+            'claimed_at': _now_iso(),
+        }, sort_keys=True)
         gl.chain.Account(sender).emit_transfer(value=u256(amount))
+
+    @gl.public.write
+    def request_claim_recovery(self, account: str, reason: str) -> str:
+        """Owner half of a two-step recovery for a claim whose transfer bounced.
+
+        A bounced native transfer returns the value to this contract but leaves
+        the claim debited. Recovery is capped by the *unaccounted* native balance
+        (balance minus treasury and outstanding claims), so it can never mint a
+        payout that was already delivered, and it never touches treasury funds.
+        """
+        self._require_owner('request a claim recovery')
+        target = _parse_address(account, 'recovery account')
+        record_raw = str(self.claim_records.get(target, ''))
+        if len(record_raw) == 0:
+            raise gl.vm.UserError(ERROR_EXPECTED + 'no recorded claim for that account')
+        record = json.loads(record_raw)
+        amount = int(record.get('amount', 0))
+        if amount <= 0:
+            raise gl.vm.UserError(ERROR_EXPECTED + 'recorded claim is empty')
+        if int(self.claims.get(target, 0)) > 0:
+            raise gl.vm.UserError(ERROR_EXPECTED + 'account still has a claimable balance')
+        if len(reason.strip()) < 40:
+            raise gl.vm.UserError(ERROR_EXPECTED + 'recovery reason must have at least 40 characters')
+        if str(self.recovery_requests.get(target, '')) != '':
+            raise gl.vm.UserError(ERROR_EXPECTED + 'recovery already requested')
+        surplus = self._surplus_atto()
+        if surplus < 0:
+            raise gl.vm.UserError(ERROR_EXPECTED + 'native balance is unavailable')
+        if surplus < amount:
+            raise gl.vm.UserError(ERROR_EXPECTED + 'no unaccounted balance to recover')
+        self.recovery_requests[target] = json.dumps({
+            'amount': amount,
+            'reason': reason.strip()[:300],
+            'requested_at': _now_iso(),
+            'requester': gl.message.sender_address.as_hex,
+        }, sort_keys=True)
+        return target.as_hex
+
+    @gl.public.write
+    def confirm_claim_recovery(self, account: str) -> None:
+        """Guardian half of a bounced-claim recovery. Re-credits the exact claim."""
+        self._require_guardian('confirm a claim recovery')
+        target = _parse_address(account, 'recovery account')
+        request_raw = str(self.recovery_requests.get(target, ''))
+        if len(request_raw) == 0:
+            raise gl.vm.UserError(ERROR_EXPECTED + 'no recovery request for that account')
+        request = json.loads(request_raw)
+        amount = int(request.get('amount', 0))
+        record_raw = str(self.claim_records.get(target, ''))
+        if len(record_raw) == 0:
+            raise gl.vm.UserError(ERROR_EXPECTED + 'claim record disappeared')
+        record = json.loads(record_raw)
+        if int(record.get('amount', 0)) != amount:
+            raise gl.vm.UserError(ERROR_EXPECTED + 'claim record changed since the request')
+        if int(self.claims.get(target, 0)) > 0:
+            raise gl.vm.UserError(ERROR_EXPECTED + 'account already has a claimable balance')
+        if self._surplus_atto() < amount:
+            raise gl.vm.UserError(ERROR_EXPECTED + 'no unaccounted balance to recover')
+        self.claims[target] = u256(int(self.claims.get(target, 0)) + amount)
+        self.claims_outstanding = u256(int(self.claims_outstanding) + amount)
+        self.claim_records[target] = ''
+        self.recovery_requests[target] = ''
 
     @gl.public.write
     def freeze(self, reason: str) -> None:
@@ -996,6 +1109,11 @@ class DaoGuard(gl.contract.Contract):
     def review_proposal(self, proposal_id: str) -> str:
         self._require_member('review a proposal')
         proposal = self._get_proposal(proposal_id)
+        sender = gl.message.sender_address
+        if sender != proposal.proposer and not self.guardians.get(sender, False):
+            raise gl.vm.UserError(
+                ERROR_EXPECTED + 'only the proposer or a guardian may trigger review'
+            )
         if proposal.status != STATUS_PENDING:
             raise gl.vm.UserError(ERROR_EXPECTED + 'proposal is not pending review')
         if proposal.review_id != '':
@@ -1024,6 +1142,7 @@ class DaoGuard(gl.contract.Contract):
             'primary',
             gl.message.sender_address,
             str(decision.get('evidence_digest', '')),
+            str(decision.get('evidence_manifest', '[]')),
         )
         proposal.review_id = review_id
         proposal.verdict = decision['verdict']
@@ -1079,6 +1198,7 @@ class DaoGuard(gl.contract.Contract):
             'appeal',
             gl.message.sender_address,
             str(decision.get('evidence_digest', '')),
+            str(decision.get('evidence_manifest', '[]')),
         )
         proposal.appeal_used = True
         proposal.review_id = review_id
@@ -1151,6 +1271,7 @@ class DaoGuard(gl.contract.Contract):
         self.treasury_atto = int(self.treasury_atto) - amount
         if amount > 0:
             self.claims[proposal.recipient] = u256(int(self.claims.get(proposal.recipient, 0)) + amount)
+            self.claims_outstanding = u256(int(self.claims_outstanding) + amount)
         proposal.status = STATUS_EXECUTED
         proposal.executed_at = _now_iso()
 
@@ -1286,6 +1407,7 @@ class DaoGuard(gl.contract.Contract):
             'violated_clauses': json.loads(review.violated_json),
             'reasoning': review.reasoning,
             'evidence_digest': review.evidence_digest,
+            'evidence_manifest': json.loads(review.evidence_manifest or '[]'),
             'flags': json.loads(review.flags_json),
             'injection_detected': review.injection_detected,
             'reviewer': review.reviewer.as_hex,
@@ -1345,3 +1467,17 @@ class DaoGuard(gl.contract.Contract):
     def get_claim(self, account: str) -> int:
         address = _parse_address(account, 'claim account')
         return int(self.claims.get(address, 0))
+
+    @gl.public.view
+    def get_claim_recovery(self, account: str) -> dict:
+        address = _parse_address(account, 'claim account')
+        record = json.loads(str(self.claim_records.get(address, '')) or '{}')
+        request = json.loads(str(self.recovery_requests.get(address, '')) or '{}')
+        return {
+            'account': address.as_hex,
+            'claims_outstanding_atto': int(self.claims_outstanding),
+            'last_claim_atto': int(record.get('amount', 0)),
+            'last_claim_at': str(record.get('claimed_at', '')),
+            'recovery_request': request,
+            'surplus_atto': self._surplus_atto(),
+        }
