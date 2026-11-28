@@ -40,11 +40,14 @@ claims_outstanding: u256              claim_records: TreeMap[Address, str]
 recovery_requests: TreeMap[Address, str]
 frozen: bool                          freeze_reason: str
 quorum_bps / approval_bps / override_bps / max_auto_atto: u256
+min_approvers: u256                    timelock_seconds: u256
 ```
 
 `Proposal` keeps the original `actions_json` and `evidence_json` so a review can
-be reproduced from chain state alone. `Review` is immutable in practice: there is
-no update path, and `review_ids` is append-only.
+be reproduced from chain state alone, plus `created_unix`, `finalized_unix` and
+`approvers` (distinct yes-voters, decremented when a vote flips). `Review` is
+immutable in practice: there is no update path, `review_ids` is append-only, and
+each row stores the `constitution_version` it applied.
 
 Scalars use `u256` and atto precision (`1 GEN = 10^18 atto`) to match the
 network's native value type. Timestamps are ISO-8601 strings from the
@@ -160,6 +163,11 @@ cannot approve a malformed or unaffordable payout.**
 | `VETO` | `vetoed` | one appeal with new evidence |
 | `ESCALATE` | `escalated` | weighted vote with `override_bps` |
 
+Two terminal statuses are reachable outside voting: `cancelled` (proposer
+withdraws before execution) and `expired` (anyone after the 14-day proposal
+TTL). Both are checked before `execute`, so a retired proposal cannot move
+treasury value.
+
 ## 4. Appeal (tier 2)
 
 - Only the original proposer may appeal, only after a `VETO`, only once.
@@ -189,14 +197,29 @@ pass      = cast >= quorum and approval >= required
 
 Defaults: `quorum 30%`, `approval 51%`, `override 66%`, `max_auto 10 GEN`.
 Hard caps: `quorum >= 20%`, `approval >= 51%`, `override >= approval`,
-`max_auto <= 100 GEN`. Changing votes is allowed until finalization; `votes` stores the side so the
-previous weight can be subtracted from the correct aggregate.
+`max_auto <= 100 GEN`. Changing votes is allowed until finalization; `votes`
+stores the side so the previous weight can be subtracted from the correct
+aggregate, and `approvers` counts distinct supporters rather than weight.
+
+Execution adds invariants that a single key cannot satisfy:
+
+```
+approvers  >= min_approvers              (default 2, floor 2, ceiling 20)
+now        >= finalized_unix + timelock_seconds   (default 1h, floor 10m, cap 7d)
+now        <  created_unix + 14 days
+```
+
+The timelock is the observation window: guardians can freeze, members can
+react, and the proposer can still cancel. If review never settles, the proposer
+cancels immediately; otherwise anyone retires the proposal after the TTL.
 
 ## 6. Treasury model
 
 ```
 deposit()  [payable]  treasury_atto += gl.message.value
 execute()             requires approved + not frozen + amount <= treasury
+                      + approvers >= min_approvers
+                      + timelock elapsed, proposal not expired/cancelled
                       treasury_atto -= amount
                       claims[recipient] += amount
 claim()               requires claims[sender] > 0 and not frozen
@@ -231,6 +254,9 @@ between.
 | Threat | Vector | Mitigation | Residual risk |
 |---|---|---|---|
 | Treasury drain | Large or deceptive transfer | deterministic limit + veto + supermajority escalation | a compromised majority can still approve |
+| Single-key payout | One member (even the owner) approves and executes | `execute` requires two distinct approvers plus a timelock; one member cannot satisfy it | the owner can add a second account it controls |
+| Rushed execution | Pass, execute and exit before anyone reacts | timelock after finalization, guardian freeze window, proposer cancel | guardians must notice within the window |
+| Stuck proposal | Evidence never settles, proposal blocks review forever | proposer cancel, 14-day expiry, no treasury effect until execution | proposer or TTL must be invoked; nothing is automatic |
 | Prompt injection | Proposal text or fetched page instructs the model | untrusted framing, heuristic + model flag, forced escalate, validators see the same text | novel injections that neither signal nor model catch |
 | Model collusion | Leader returns a favorable ruling | validators re-run and compare | if all validators collude, consensus fails to protect |
 | Evidence fabrication | Fake audit page | evidence digest + proposer accountability + appeal | on-chain cannot prove a URL is honest |
@@ -260,7 +286,6 @@ after it.
 
 Reasonable next steps without changing the safety model:
 
-- **Timelock**: queue `approved` proposals for N seconds before `execute`.
 - **Multi-action execution**: extend `actions_json` and the executor to batch
   transfers; keep the sum check.
 - **Guardian supermajority freeze**: require M-of-N guardians to freeze, owner
@@ -281,7 +306,7 @@ model, and every ruling is stored with enough context to reproduce it.
 | Proposals | ids/pagination, title/summary/category/amount, actions, evidence, recipient, non-member |
 | Guard review | allow, veto with clauses, insufficient treasury, above limit, injection, missing/unreachable evidence, append-only reviews, validator agree/disagree/error, evidence-manifest binding, mutated-body rejection, exact veto-set match, review caller authorization |
 | Voting | weights, double vote, vote change, quorum, approved/rejected, override threshold |
-| Treasury | deposit, execution, claim accounting, claim records, bounce recovery (both roles, surplus requirement, replay rejection), insufficient at execute, freeze |
+| Treasury | deposit, execution, claim accounting, claim records, bounce recovery (both roles, surplus requirement, replay rejection), insufficient at execute, freeze, two-approver floor, timelock, execution-policy caps, proposer cancel, TTL expiry |
 | Appeal | proposer-only, allowed-only, new evidence, justification, overturn, uphold, single use, deterministic override |
 
 Direct mode runs the leader only; validator behavior is exercised with
@@ -303,6 +328,13 @@ review under consensus, voting and deposit accounting.
 - **Bounced claim**: read `get_claim_recovery(account)`; when
   `surplus_atto >= last_claim_atto`, the owner requests recovery and a guardian
   confirms it. Delivered claims leave no surplus and cannot be re-credited.
+- **Stuck proposal**: if review never settles, the proposer calls
+  `cancel_proposal(id)` and resubmits with evidence that resolves. After 14 days
+  anyone can call `expire_proposal(id)`. Neither path moves treasury value.
+- **Execution policy**: `set_execution_policy(min_approvers, timelock_seconds)`
+  is owner-only but cannot go below 2 approvers or 10 minutes, and cannot
+  exceed 20 approvers or 7 days. Setting it higher is safe; lowering it is
+  bounded by those constants.
 - **Migration**: deploy a new contract, migrate treasury via an approved
   proposal that credits claims, and publish the new address in the charter.
 
@@ -317,10 +349,13 @@ review under consensus, voting and deposit accounting.
   execution.
 - Claims are pull-based and single-shot: a bounce is recoverable only while the
   returned value is visible as surplus and before the claim record is reused.
-- A DAO with one member is centralized by construction. The guard bounds model
-  error and treasury arithmetic; it does not make a single key trustworthy.
-  Deploy with at least three independent members and a guardian that is not the
-  proposer.
+- A single key cannot execute a payout, but it can still shape the
+  membership: the owner adds members, so a compromised owner can create a
+  second account it controls. The two-approver floor and timelock make that
+  collusion explicit and auditable; they cannot prove independence. Deploy with
+  at least three independent members and a guardian that is not the proposer.
+- Execution requires the timelock to elapse in real time. Direct tests advance
+  the VM clock; on a live network the default one-hour wait is unavoidable.
 - No upgrade proxy: fixes require a migration.
 - Treasury accounting trusts `deposit()`; GEN sent to the contract by other
   means is not credited automatically.

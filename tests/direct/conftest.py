@@ -46,3 +46,11 @@ def funded_dao(dao, direct_vm, direct_owner):
     dao.deposit()
     direct_vm.value = 0
     return dao
+
+
+@pytest.fixture
+def exec_dao(funded_dao, direct_vm, direct_owner, direct_alice):
+    """Funded DAO with a second member, so execution can gather two approvers."""
+    direct_vm.sender = direct_owner
+    funded_dao.add_member(direct_alice.as_hex, 1)
+    return funded_dao

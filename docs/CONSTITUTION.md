@@ -61,18 +61,24 @@ is yours.
 | `override_bps` | 6600 (66%) | 66–80% | supermajority to override an escalation |
 | `max_auto_atto` | 10 GEN | 1–50 GEN | above this, every spend is escalated |
 
-Invariants enforced by `set_governance`: `quorum_bps >= 1000`,
-`approval_bps >= 5100`, `5000 <= override_bps <= 10000`, and
-`override_bps >= approval_bps`.
+Invariants enforced by `set_governance`: `quorum_bps >= 2000`,
+`approval_bps >= 5100`, `override_bps <= 10000`, `override_bps >= approval_bps`,
+and `max_auto_atto <= 100 GEN`.
+
+Execution invariants enforced by `execute`: at least `min_approvers` distinct
+yes-voters (default 2, floor 2), the proposal timelock must have elapsed
+(default 1 hour, floor 10 minutes, cap 7 days), and the proposal must not be
+cancelled, expired or older than 14 days. `set_execution_policy` can raise these
+but not lower them past the floors.
 
 ## Amendment process
 
 1. Owner drafts the change in the forum and announces the new version.
 2. `add_clause` / `update_clause` / `set_clause_active` bumps
    `constitution_version`.
-3. Proposals reviewed after the bump use the new text; earlier reviews keep the
-   version they were judged under (the version is not stored per review, so
-   record it in the forum if that matters to you).
+3. Proposals reviewed after the bump use the new text. Each `Review` stores the
+   `constitution_version` it was judged under, so a ruling stays tied to the
+   exact text that produced it.
 4. Removing a clause is `set_clause_active(id, false)`; ids are never reused.
 
 ## Appeals

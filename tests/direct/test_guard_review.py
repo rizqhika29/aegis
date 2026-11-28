@@ -47,6 +47,7 @@ def test_allow_review(funded_dao, direct_vm, direct_owner):
     assert review["verdict"] == "ALLOW"
     assert review["flags"] == []
     assert len(review["evidence_digest"]) == 64
+    assert review["constitution_version"] == 4
     assert review["reviewer"] == direct_owner.as_hex
 
 

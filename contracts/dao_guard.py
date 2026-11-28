@@ -50,6 +50,8 @@ STATUS_ESCALATED = 'escalated'
 STATUS_APPROVED = 'approved'
 STATUS_REJECTED = 'rejected'
 STATUS_EXECUTED = 'executed'
+STATUS_CANCELLED = 'cancelled'
+STATUS_EXPIRED = 'expired'
 
 SEVERITIES = ('critical', 'high', 'medium', 'low')
 CATEGORIES = ('treasury', 'policy', 'membership', 'integration', 'other')
@@ -64,6 +66,11 @@ MAX_EVIDENCE_MANIFEST_CHARS = 4000
 BPS = 10000
 HARD_MAX_AUTO_ATTO = 100 * 10**18
 MIN_QUORUM_BPS = 2000
+MIN_APPROVERS_FLOOR = 2
+MIN_APPROVERS_CEILING = 20
+MIN_TIMELOCK_SECONDS = 600
+MAX_TIMELOCK_SECONDS = 7 * 24 * 3600
+PROPOSAL_TTL_SECONDS = 14 * 24 * 3600
 
 # Phrases that almost never appear in honest proposals. They do not veto on
 # their own: they are a signal for the model and force an ESCALATE when the
@@ -167,7 +174,10 @@ class Proposal:
     review_id: str
     for_votes: u256
     against_votes: u256
+    approvers: u256
     appeal_used: bool
+    created_unix: u256
+    finalized_unix: u256
     finalized_at: str
     executed_at: str
 
@@ -187,6 +197,7 @@ class Review:
     evidence_manifest: str
     flags_json: str
     injection_detected: bool
+    constitution_version: u256
     reviewer: Address
     created_at: str
 
@@ -207,6 +218,10 @@ def _parse_address(text: str, field: str) -> Address:
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _now_unix() -> int:
+    return int(datetime.now(timezone.utc).timestamp())
 
 
 def _clamp_int(value, low: int, high: int, fallback: int) -> int:
@@ -644,6 +659,8 @@ class DaoGuard(gl.contract.Contract):
     approval_bps: u256
     override_bps: u256
     max_auto_atto: u256
+    min_approvers: u256
+    timelock_seconds: u256
 
     def __init__(self, dao_name: str, constitution_title: str = 'Founding Charter') -> None:
         if len(dao_name.strip()) == 0:
@@ -679,6 +696,8 @@ class DaoGuard(gl.contract.Contract):
         self.approval_bps = 5100
         self.override_bps = 6600
         self.max_auto_atto = 10 * 10**18
+        self.min_approvers = 2
+        self.timelock_seconds = 3600
 
     # -- internal helpers ---------------------------------------------------
 
@@ -801,6 +820,7 @@ class DaoGuard(gl.contract.Contract):
             evidence_manifest=evidence_manifest[:MAX_EVIDENCE_MANIFEST_CHARS],
             flags_json=json.dumps(decision['flags'], sort_keys=True),
             injection_detected=bool(decision['injection_detected']),
+            constitution_version=u256(int(self.constitution_version)),
             reviewer=reviewer,
             created_at=_now_iso(),
         )
@@ -884,6 +904,23 @@ class DaoGuard(gl.contract.Contract):
         self.approval_bps = approval_bps
         self.override_bps = override_bps
         self.max_auto_atto = max_auto_atto
+
+    @gl.public.write
+    def set_execution_policy(self, min_approvers: int, timelock_seconds: int) -> None:
+        """Owner may tune execution, but never below two approvers or ten minutes."""
+        self._require_owner('change the execution policy')
+        if min_approvers < MIN_APPROVERS_FLOOR or min_approvers > MIN_APPROVERS_CEILING:
+            raise gl.vm.UserError(
+                ERROR_EXPECTED + 'min_approvers must be between '
+                + str(MIN_APPROVERS_FLOOR) + ' and ' + str(MIN_APPROVERS_CEILING)
+            )
+        if timelock_seconds < MIN_TIMELOCK_SECONDS or timelock_seconds > MAX_TIMELOCK_SECONDS:
+            raise gl.vm.UserError(
+                ERROR_EXPECTED + 'timelock_seconds must be between '
+                + str(MIN_TIMELOCK_SECONDS) + ' and ' + str(MAX_TIMELOCK_SECONDS)
+            )
+        self.min_approvers = u256(min_approvers)
+        self.timelock_seconds = u256(timelock_seconds)
 
     # -- roles --------------------------------------------------------------
 
@@ -1097,7 +1134,10 @@ class DaoGuard(gl.contract.Contract):
             review_id='',
             for_votes=u256(0),
             against_votes=u256(0),
+            approvers=u256(0),
             appeal_used=False,
+            created_unix=u256(_now_unix()),
+            finalized_unix=u256(0),
             finalized_at='',
             executed_at='',
         )
@@ -1227,11 +1267,13 @@ class DaoGuard(gl.contract.Contract):
                 raise gl.vm.UserError(ERROR_EXPECTED + 'already voted on this proposal')
             if previous:
                 proposal.for_votes = u256(int(proposal.for_votes) - weight)
+                proposal.approvers = u256(int(proposal.approvers) - 1)
             else:
                 proposal.against_votes = u256(int(proposal.against_votes) - weight)
         self.votes[key] = support
         if support:
             proposal.for_votes = u256(int(proposal.for_votes) + weight)
+            proposal.approvers = u256(int(proposal.approvers) + 1)
         else:
             proposal.against_votes = u256(int(proposal.against_votes) + weight)
 
@@ -1252,6 +1294,7 @@ class DaoGuard(gl.contract.Contract):
             threshold = int(self.override_bps)
         support_bps = (for_votes * BPS) // cast if cast > 0 else 0
         proposal.finalized_at = _now_iso()
+        proposal.finalized_unix = u256(_now_unix())
         if support_bps >= threshold:
             proposal.status = STATUS_APPROVED
         else:
@@ -1265,6 +1308,15 @@ class DaoGuard(gl.contract.Contract):
             raise gl.vm.UserError(ERROR_EXPECTED + 'proposal is not approved')
         if self.frozen:
             raise gl.vm.UserError(ERROR_EXPECTED + 'treasury is frozen')
+        unlock = int(proposal.finalized_unix) + int(self.timelock_seconds)
+        if _now_unix() < unlock:
+            raise gl.vm.UserError(ERROR_EXPECTED + 'execution timelock has not elapsed')
+        required = int(self.min_approvers)
+        if int(proposal.approvers) < required:
+            raise gl.vm.UserError(
+                ERROR_EXPECTED + 'proposal needs at least '
+                + str(required) + ' distinct approvers'
+            )
         amount = int(proposal.amount_atto)
         if amount > int(self.treasury_atto):
             raise gl.vm.UserError(ERROR_EXPECTED + 'insufficient treasury balance')
@@ -1274,6 +1326,32 @@ class DaoGuard(gl.contract.Contract):
             self.claims_outstanding = u256(int(self.claims_outstanding) + amount)
         proposal.status = STATUS_EXECUTED
         proposal.executed_at = _now_iso()
+
+    @gl.public.write
+    def cancel_proposal(self, proposal_id: str) -> str:
+        """Proposer escape hatch: withdraw a proposal stuck in review or voting."""
+        proposal = self._get_proposal(proposal_id)
+        if gl.message.sender_address != proposal.proposer:
+            raise gl.vm.UserError(ERROR_EXPECTED + 'only the proposer may cancel this proposal')
+        if proposal.status in (STATUS_EXECUTED, STATUS_REJECTED, STATUS_CANCELLED, STATUS_EXPIRED):
+            raise gl.vm.UserError(
+                ERROR_EXPECTED + 'proposal cannot be cancelled in status ' + proposal.status
+            )
+        proposal.status = STATUS_CANCELLED
+        return proposal.status
+
+    @gl.public.write
+    def expire_proposal(self, proposal_id: str) -> str:
+        """Any caller can retire a proposal after the constitutional TTL."""
+        proposal = self._get_proposal(proposal_id)
+        if proposal.status in (STATUS_EXECUTED, STATUS_REJECTED, STATUS_CANCELLED, STATUS_EXPIRED):
+            raise gl.vm.UserError(
+                ERROR_EXPECTED + 'proposal cannot expire in status ' + proposal.status
+            )
+        if _now_unix() < int(proposal.created_unix) + PROPOSAL_TTL_SECONDS:
+            raise gl.vm.UserError(ERROR_EXPECTED + 'proposal has not reached its TTL')
+        proposal.status = STATUS_EXPIRED
+        return proposal.status
 
     # -- views --------------------------------------------------------------
 
@@ -1296,6 +1374,9 @@ class DaoGuard(gl.contract.Contract):
             'approval_bps': int(self.approval_bps),
             'override_bps': int(self.override_bps),
             'max_auto_atto': int(self.max_auto_atto),
+            'min_approvers': int(self.min_approvers),
+            'timelock_seconds': int(self.timelock_seconds),
+            'proposal_ttl_seconds': PROPOSAL_TTL_SECONDS,
         }
 
     @gl.public.view
@@ -1375,7 +1456,12 @@ class DaoGuard(gl.contract.Contract):
             'review_id': proposal.review_id,
             'for_votes': int(proposal.for_votes),
             'against_votes': int(proposal.against_votes),
+            'approvers': int(proposal.approvers),
             'appeal_used': proposal.appeal_used,
+            'created_unix': int(proposal.created_unix),
+            'finalized_unix': int(proposal.finalized_unix),
+            'executable_after': int(proposal.finalized_unix) + int(self.timelock_seconds),
+            'expires_at': int(proposal.created_unix) + PROPOSAL_TTL_SECONDS,
             'finalized_at': proposal.finalized_at,
             'executed_at': proposal.executed_at,
         }
@@ -1410,6 +1496,7 @@ class DaoGuard(gl.contract.Contract):
             'evidence_manifest': json.loads(review.evidence_manifest or '[]'),
             'flags': json.loads(review.flags_json),
             'injection_detected': review.injection_detected,
+            'constitution_version': int(review.constitution_version),
             'reviewer': review.reviewer.as_hex,
             'created_at': review.created_at,
         }
@@ -1449,6 +1536,9 @@ class DaoGuard(gl.contract.Contract):
             'approval_bps': threshold,
             'support_bps': support_bps,
             'approval_met': support_bps >= threshold,
+            'approvers': int(proposal.approvers),
+            'min_approvers': int(self.min_approvers),
+            'approver_floor_met': int(proposal.approvers) >= int(self.min_approvers),
         }
 
     @gl.public.view

@@ -56,11 +56,15 @@ stays deterministic and outranks the model.
    unaccounted native balance (treasury and outstanding claims are untouchable),
    so recovery cannot pretend a delivered payout was never paid out.
 5. **Append-only audit.** Reviews are never overwritten. Each one stores the
-   aggregate evidence digest and a per-URL manifest (URL, status, sha256 of the
-   normalized body) so the ruling can be checked against exactly what was
-   fetched, link by link.
+   constitution version it applied, the aggregate evidence digest and a per-URL
+   manifest (URL, status, sha256 of the normalized body), so the ruling can be
+   checked against exactly what was fetched, link by link.
 6. **Freeze switch.** Any guardian can freeze voting, execution and claims; only
    the owner can unfreeze.
+7. **No single-key payout, no stuck proposal.** `execute` needs at least two
+   distinct yes-voters, waits a timelock (default 1 hour, floor 10 minutes), and
+   only works while the proposal is younger than 14 days. A proposal stuck in
+   review can be cancelled by its proposer; anyone may expire it after the TTL.
 
 ## Contract API
 
@@ -70,6 +74,7 @@ stays deterministic and outranks the model.
 | `claim()` | write | beneficiary | withdraw an executed payout |
 | `add_clause / update_clause / set_clause_active` | write | owner | amend the constitution |
 | `set_governance(quorum, approval, override, max_auto)` | write | owner | tune thresholds inside hard caps (quorum >= 20%, max_auto <= 100 GEN) |
+| `set_execution_policy(min_approvers, timelock_seconds)` | write | owner | tune execution inside hard caps (>= 2 approvers, >= 10 min) |
 | `add_member / remove_member` | write | owner | manage weighted membership |
 | `add_guardian / remove_guardian` | write | owner | manage the guardian council |
 | `create_proposal(...)` | write | member | submit a treasury/policy proposal |
@@ -79,17 +84,21 @@ stays deterministic and outranks the model.
 | `confirm_claim_recovery(account)` | write | guardian | re-credit the recorded claim |
 | `vote(id, support)` | write | member | weighted vote, changeable |
 | `finalize(id)` | write | anyone | check quorum + approval threshold |
-| `execute(id)` | write | anyone | credit an approved payout |
+| `execute(id)` | write | anyone | credit an approved payout after timelock and >= 2 approvers |
+| `cancel_proposal(id)` | write | proposer | withdraw a proposal before execution |
+| `expire_proposal(id)` | write | anyone | retire a proposal after the 14-day TTL |
 | `freeze(reason) / unfreeze()` | write | guardian / owner | emergency controls |
 | `get_*` | view | anyone | constitution, proposals, reviews, tally, treasury |
 
 Proposal lifecycle:
 
 ```
-pending ──review──▶ allowed ──vote+finalize──▶ approved ──execute──▶ executed
+pending ──review──▶ allowed ──vote+finalize──▶ approved ──timelock+2 approvers──▶ executed
    │                  │                          │
    ├──▶ vetoed ──appeal──▶ allowed | vetoed      └──▶ rejected
-   └──▶ escalated ──vote+finalize(override)──▶ approved | rejected
+   ├──▶ escalated ──vote+finalize(override)──▶ approved | rejected
+   ├──▶ cancelled  (proposer, before execution)
+   └──▶ expired    (anyone, after 14 days)
 ```
 
 ## Repository layout
@@ -167,7 +176,10 @@ Copy-Item .env.example .env   # then set GENLAYER_PRIVATE_KEY
 python deploy/deploy_dao.py --network testnet_bradbury --name "My DAO"
 ```
 
-The script prints the contract address. On Studio you can also paste
+The script prints the contract address. After deploying, add at least one more
+member (`add_member`) before any payout: execution requires two distinct
+approvers, so a fresh single-member DAO can review and vote but cannot move
+funds. On Studio you can also paste
 `contracts/dao_guard.py` into the Studio deploy screen; the pinned header is
 already correct for Studio and Testnet Bradbury Phase 3.
 
@@ -183,6 +195,9 @@ already correct for Studio and Testnet Bradbury Phase 3.
 | Evidence mutation | per-URL sha256 manifest must reproduce across validators; a swapped page fails consensus |
 | Silent rule bypass | deterministic overrides always applied after the model returns |
 | Unauthorized spending | weighted vote + quorum + threshold, guardian freeze (halts proposal creation, voting and execution) |
+| Single-key payout | at least two distinct yes-voters, enforced at execution |
+| Rushed execution | timelock after finalization (default 1 hour, hard floor 10 minutes) |
+| Stuck or stale proposal | proposer cancel, 14-day expiry, no treasury movement until executed |
 | Failed native transfer | pull-payment claims; bounced value is recoverable through a two-step, surplus-capped re-credit |
 | Evidence tampering after the fact | aggregate digest and per-URL manifest stored per review |
 
@@ -191,7 +206,7 @@ the reasoning behind each boundary.
 
 ## Status
 
-Tested in direct mode with mocked web/LLM (90 tests) and linted/validated with
+Tested in direct mode with mocked web/LLM (95 tests) and linted/validated with
 `genvm-lint` against the pinned v0.4 runner. The five consensus tests in
 `tests/integration` deploy the contract, write state, vote and run a real
 web/LLM guard review; all five pass on GenLayer's Studio network. Localnet
@@ -199,10 +214,10 @@ remains the recommended dev loop once Docker Desktop is available (see
 [Networks](#networks)).
 
 **Trust model.** The guard limits what the *model* and the *numbers* can do; it
-does not make one key trustworthy. A DAO with a single member is centralized by
-construction: that member meets quorum alone and can pass any proposal the guard
-does not veto. Deploy with at least three independent members, keep the guardian
-separate from the proposer, and treat `max_auto_atto` (hard-capped at 100 GEN)
-as the blast radius for a single bad review. This repository ships the contract
-and tooling only; there is no frontend to confuse accepted with finalized
-transactions.
+does not make one key trustworthy. Two distinct approving members and the
+timelock stop a single key from moving funds, but the owner can still add a
+second account it controls. Deploy with at least three independent members,
+keep the guardian separate from the proposer, and treat `max_auto_atto`
+(hard-capped at 100 GEN) as the blast radius for a single bad review. This
+repository ships the contract and tooling only; there is no frontend to confuse
+accepted with finalized transactions.

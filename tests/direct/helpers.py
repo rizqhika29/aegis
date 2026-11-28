@@ -1,6 +1,7 @@
 """Shared helpers for Aegis direct-mode tests."""
 
 import json
+from datetime import datetime, timedelta
 
 DAO_PATH = "contracts/dao_guard.py"
 GEN = 10**18
@@ -80,6 +81,22 @@ def decision(
 
 def make_actions(amount=5 * GEN, to="0x0000000000000000000000000000000000000001"):
     return json.dumps([{"kind": "transfer", "to": to, "amount_atto": str(amount)}])
+
+
+def advance(vm, seconds=3700):
+    """Move the VM clock forward so the execution timelock has elapsed."""
+    base = datetime.fromisoformat(str(vm._datetime).replace("Z", "+00:00"))
+    vm.warp((base + timedelta(seconds=seconds)).isoformat())
+
+
+def approve(dao, vm, proposal_id, voters):
+    """Cast one yes vote per voter, finalize, and skip the timelock."""
+    for voter in voters:
+        vm.sender = voter
+        dao.vote(proposal_id, True)
+    dao.finalize(proposal_id)
+    advance(vm)
+    return dao.get_proposal(proposal_id)
 
 
 def open_proposal(dao, vm, proposer, amount=5 * GEN, verdict="ALLOW", risk=10, clauses=None):
