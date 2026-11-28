@@ -11,9 +11,22 @@ From the repository root:
 .\.venv\Scripts\python.exe -m http.server 8080 --directory frontend
 ```
 
-Open `http://localhost:8080`. Serving from the repository root is what makes
-`/frontend/...` imports resolve; opening `index.html` from the filesystem will
-not work because ES modules need an HTTP origin.
+Open `http://localhost:8080`. `--directory frontend` serves the console at the
+domain root, so its relative module imports resolve. Opening `index.html`
+straight from the filesystem will not work because ES modules need an HTTP
+origin.
+
+## Deploy
+
+The repository root contains `vercel.json`: it runs a no-op build, publishes
+this directory, and adds baseline security headers. Import the repository at
+[vercel.com/new](https://vercel.com/new) and deploy with the default root
+directory; no environment variables or framework preset are needed. Because the
+router is hash-based (`#/proposals/P-1023`), the server only ever needs to
+serve `index.html`; no SPA rewrite rule is required.
+
+To deploy only this folder, set Vercel's Root Directory to `frontend` and use
+the "Other" framework preset instead.
 
 ## Routes
 

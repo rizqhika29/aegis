@@ -174,6 +174,15 @@ bundle a wallet or a contract bridge; it is a product walkthrough, not a
 custody surface. See [frontend/README.md](frontend/README.md) for routes and
 demo limitations.
 
+### Deploy to Vercel
+
+The repository is Vercel-ready. `vercel.json` at the root runs a no-op build,
+publishes `frontend/`, and adds baseline security headers. Import
+`rizqhika29/aegis` at [vercel.com/new](https://vercel.com/new), keep the root
+directory at the repository root, and deploy; there are no environment
+variables, install steps, or framework presets to configure. Hash routing means
+no rewrite rules are needed.
+
 ## Networks
 
 | Network | Endpoint | Setup |
