@@ -24,6 +24,9 @@ Guard design principles:
    vote, but a VETO can only be lifted by a successful appeal.
 4. Money moves on the pull model. Executed proposals credit a claim that the
    beneficiary withdraws, so a failed execution never strands funds.
+5. Setup powers end at launch. Once the first proposal exists, clauses,
+   membership and parameters change only through a reviewed, voted and
+   timelocked proposal action, never through a direct owner write.
 """
 
 import hashlib
@@ -55,7 +58,19 @@ STATUS_EXPIRED = 'expired'
 
 SEVERITIES = ('critical', 'high', 'medium', 'low')
 CATEGORIES = ('treasury', 'policy', 'membership', 'integration', 'other')
-ACTION_KINDS = ('transfer', 'policy', 'integration', 'other')
+ACTION_KINDS = (
+    'transfer',
+    'add_member',
+    'remove_member',
+    'add_clause',
+    'update_clause',
+    'set_clause_active',
+    'set_governance',
+    'set_execution_policy',
+    'policy',
+    'integration',
+    'other',
+)
 
 MAX_EVIDENCE = 3
 MAX_EVIDENCE_CHARS = 2500
@@ -325,10 +340,70 @@ def _parse_actions(raw: str) -> list:
             if entry['amount_atto'] <= 0:
                 raise gl.vm.UserError(ERROR_EXPECTED + 'transfer amount_atto must be positive')
             entry['to'] = str(action.get('to', ''))
+        elif kind == 'add_member':
+            entry['address'] = _parse_address(action.get('address', ''), 'member address').as_hex
+            entry['weight'] = _action_int(action, 'weight', 1, 1000, 'member weight')
+        elif kind == 'remove_member':
+            entry['address'] = _parse_address(action.get('address', ''), 'member address').as_hex
+        elif kind in ('add_clause', 'update_clause'):
+            clause_id = str(action.get('clause_id', '')).strip().upper()
+            if len(clause_id) < 2 or len(clause_id) > 24:
+                raise gl.vm.UserError(ERROR_EXPECTED + 'clause_id must be 2-24 characters')
+            severity = str(action.get('severity', '')).strip().lower()
+            if severity not in SEVERITIES:
+                raise gl.vm.UserError(ERROR_EXPECTED + 'severity must be one of: ' + ', '.join(SEVERITIES))
+            title = str(action.get('title', '')).strip()
+            text = str(action.get('text', '')).strip()
+            if len(title) < 4 or len(text) < 20:
+                raise gl.vm.UserError(ERROR_EXPECTED + 'clause title or text is too short')
+            entry['clause_id'] = clause_id
+            entry['title'] = title[:160]
+            entry['text'] = text[:1500]
+            entry['severity'] = severity
+        elif kind == 'set_clause_active':
+            clause_id = str(action.get('clause_id', '')).strip().upper()
+            if len(clause_id) < 2 or len(clause_id) > 24:
+                raise gl.vm.UserError(ERROR_EXPECTED + 'clause_id must be 2-24 characters')
+            entry['clause_id'] = clause_id
+            entry['active'] = _action_bool(action, 'active')
+        elif kind == 'set_governance':
+            entry['quorum_bps'] = _action_int(action, 'quorum_bps', 0, 10000, 'quorum_bps')
+            entry['approval_bps'] = _action_int(action, 'approval_bps', 0, 10000, 'approval_bps')
+            entry['override_bps'] = _action_int(action, 'override_bps', 0, 10000, 'override_bps')
+            entry['max_auto_atto'] = _action_int(action, 'max_auto_atto', 0, 10**21, 'max_auto_atto')
+        elif kind == 'set_execution_policy':
+            entry['min_approvers'] = _action_int(
+                action, 'min_approvers', 1, 100, 'min_approvers'
+            )
+            entry['timelock_seconds'] = _action_int(
+                action, 'timelock_seconds', 0, 10**8, 'timelock_seconds'
+            )
         else:
             entry['note'] = str(action.get('note', ''))[:400]
         result.append(entry)
     return result
+
+
+def _action_int(action: dict, field: str, low: int, high: int, label: str) -> int:
+    try:
+        value = int(str(action.get(field, '')).strip())
+    except ValueError:
+        raise gl.vm.UserError(ERROR_EXPECTED + label + ' must be an integer')
+    if value < low or value > high:
+        raise gl.vm.UserError(ERROR_EXPECTED + label + ' is out of range')
+    return value
+
+
+def _action_bool(action: dict, field: str) -> bool:
+    value = action.get(field)
+    if isinstance(value, bool):
+        return value
+    text = str(value).strip().lower()
+    if text == 'true':
+        return True
+    if text == 'false':
+        return False
+    raise gl.vm.UserError(ERROR_EXPECTED + field + ' must be a boolean')
 
 
 def _parse_evidence(raw: str) -> list:
@@ -719,6 +794,124 @@ class DaoGuard(gl.contract.Contract):
             raise gl.vm.UserError(ERROR_EXPECTED + 'only an active member may ' + action)
         return member
 
+    def _require_bootstrap(self, action: str) -> None:
+        """Owner setup powers end permanently when the first proposal is filed."""
+        if int(self.proposal_count) > 0:
+            raise gl.vm.UserError(
+                ERROR_EXPECTED + action + ' now requires a passed governance proposal'
+            )
+
+    def _apply_add_clause(self, clause_id: str, title: str, text: str, severity: str) -> None:
+        normalized_id = clause_id.strip().upper()
+        if len(normalized_id) < 2 or len(normalized_id) > 24:
+            raise gl.vm.UserError(ERROR_EXPECTED + 'clause_id must be 2-24 characters')
+        if self.clauses.get(normalized_id) is not None:
+            raise gl.vm.UserError(ERROR_EXPECTED + 'clause already exists: ' + normalized_id)
+        if severity not in SEVERITIES:
+            raise gl.vm.UserError(ERROR_EXPECTED + 'severity must be one of: ' + ', '.join(SEVERITIES))
+        if len(title.strip()) < 4 or len(text.strip()) < 20:
+            raise gl.vm.UserError(ERROR_EXPECTED + 'clause title or text is too short')
+        self.clauses[normalized_id] = Clause(
+            clause_id=normalized_id,
+            title=title.strip()[:160],
+            text=text.strip()[:1500],
+            severity=severity,
+            active=True,
+        )
+        self.clause_ids.append(normalized_id)
+        self.constitution_version = int(self.constitution_version) + 1
+
+    def _apply_update_clause(self, clause_id: str, title: str, text: str, severity: str) -> None:
+        normalized_id = clause_id.strip().upper()
+        clause = self.clauses.get(normalized_id)
+        if clause is None:
+            raise gl.vm.UserError(ERROR_EXPECTED + 'unknown clause: ' + normalized_id)
+        if severity not in SEVERITIES:
+            raise gl.vm.UserError(ERROR_EXPECTED + 'severity must be one of: ' + ', '.join(SEVERITIES))
+        if len(title.strip()) < 4 or len(text.strip()) < 20:
+            raise gl.vm.UserError(ERROR_EXPECTED + 'clause title or text is too short')
+        clause.title = title.strip()[:160]
+        clause.text = text.strip()[:1500]
+        clause.severity = severity
+        self.constitution_version = int(self.constitution_version) + 1
+
+    def _apply_set_clause_active(self, clause_id: str, active: bool) -> None:
+        clause = self.clauses.get(clause_id.strip().upper())
+        if clause is None:
+            raise gl.vm.UserError(ERROR_EXPECTED + 'unknown clause: ' + clause_id)
+        clause.active = bool(active)
+        self.constitution_version = int(self.constitution_version) + 1
+
+    def _apply_set_governance(
+        self,
+        quorum_bps: int,
+        approval_bps: int,
+        override_bps: int,
+        max_auto_atto: int,
+    ) -> None:
+        if quorum_bps < MIN_QUORUM_BPS or quorum_bps > 10000:
+            raise gl.vm.UserError(
+                ERROR_EXPECTED + 'quorum must be between 2000 and 10000 bps'
+            )
+        if approval_bps < 5100 or approval_bps > 10000:
+            raise gl.vm.UserError(ERROR_EXPECTED + 'approval must be between 5100 and 10000 bps')
+        if override_bps < approval_bps or override_bps > 10000:
+            raise gl.vm.UserError(ERROR_EXPECTED + 'override must be between approval and 10000 bps')
+        if max_auto_atto < 0 or max_auto_atto > HARD_MAX_AUTO_ATTO:
+            raise gl.vm.UserError(
+                ERROR_EXPECTED + 'max_auto_atto must be between 0 and 100 GEN'
+            )
+        self.quorum_bps = quorum_bps
+        self.approval_bps = approval_bps
+        self.override_bps = override_bps
+        self.max_auto_atto = max_auto_atto
+
+    def _apply_set_execution_policy(self, min_approvers: int, timelock_seconds: int) -> None:
+        if min_approvers < MIN_APPROVERS_FLOOR or min_approvers > MIN_APPROVERS_CEILING:
+            raise gl.vm.UserError(
+                ERROR_EXPECTED + 'min_approvers must be between '
+                + str(MIN_APPROVERS_FLOOR) + ' and ' + str(MIN_APPROVERS_CEILING)
+            )
+        if timelock_seconds < MIN_TIMELOCK_SECONDS or timelock_seconds > MAX_TIMELOCK_SECONDS:
+            raise gl.vm.UserError(
+                ERROR_EXPECTED + 'timelock_seconds must be between '
+                + str(MIN_TIMELOCK_SECONDS) + ' and ' + str(MAX_TIMELOCK_SECONDS)
+            )
+        self.min_approvers = u256(min_approvers)
+        self.timelock_seconds = u256(timelock_seconds)
+
+    def _apply_add_member(self, address: str, weight: int) -> None:
+        if weight <= 0 or weight > 1000:
+            raise gl.vm.UserError(ERROR_EXPECTED + 'member weight must be between 1 and 1000')
+        member_address = _parse_address(address, 'member address')
+        existing = self.members.get(member_address)
+        if existing is not None:
+            if existing.active:
+                raise gl.vm.UserError(ERROR_EXPECTED + 'member already active')
+            self.total_weight = int(self.total_weight) + weight
+            existing.weight = weight
+            existing.active = True
+            self.member_count = int(self.member_count) + 1
+            return
+        self.members[member_address] = Member(
+            weight=u256(weight),
+            joined_at=_now_iso(),
+            active=True,
+        )
+        self.member_count = int(self.member_count) + 1
+        self.total_weight = int(self.total_weight) + weight
+
+    def _apply_remove_member(self, address: str) -> None:
+        member_address = _parse_address(address, 'member address')
+        member = self.members.get(member_address)
+        if member is None or not member.active:
+            raise gl.vm.UserError(ERROR_EXPECTED + 'member is not active')
+        if member_address == self.owner:
+            raise gl.vm.UserError(ERROR_EXPECTED + 'the owner cannot be removed')
+        member.active = False
+        self.member_count = int(self.member_count) - 1
+        self.total_weight = int(self.total_weight) - int(member.weight)
+
     def _surplus_atto(self) -> int:
         """Native balance minus every internal obligation. -1 when unreadable."""
         try:
@@ -834,50 +1027,24 @@ class DaoGuard(gl.contract.Contract):
 
     @gl.public.write
     def add_clause(self, clause_id: str, title: str, text: str, severity: str) -> None:
+        """Bootstrap only: after the first proposal, use an add_clause action."""
         self._require_owner('amend the constitution')
-        normalized_id = clause_id.strip().upper()
-        if len(normalized_id) < 2 or len(normalized_id) > 24:
-            raise gl.vm.UserError(ERROR_EXPECTED + 'clause_id must be 2-24 characters')
-        if self.clauses.get(normalized_id) is not None:
-            raise gl.vm.UserError(ERROR_EXPECTED + 'clause already exists: ' + normalized_id)
-        if severity not in SEVERITIES:
-            raise gl.vm.UserError(ERROR_EXPECTED + 'severity must be one of: ' + ', '.join(SEVERITIES))
-        if len(title.strip()) < 4 or len(text.strip()) < 20:
-            raise gl.vm.UserError(ERROR_EXPECTED + 'clause title or text is too short')
-        self.clauses[normalized_id] = Clause(
-            clause_id=normalized_id,
-            title=title.strip()[:160],
-            text=text.strip()[:1500],
-            severity=severity,
-            active=True,
-        )
-        self.clause_ids.append(normalized_id)
-        self.constitution_version = int(self.constitution_version) + 1
+        self._require_bootstrap('amending the constitution')
+        self._apply_add_clause(clause_id, title, text, severity)
 
     @gl.public.write
     def update_clause(self, clause_id: str, title: str, text: str, severity: str) -> None:
+        """Bootstrap only: after the first proposal, use an update_clause action."""
         self._require_owner('amend the constitution')
-        normalized_id = clause_id.strip().upper()
-        clause = self.clauses.get(normalized_id)
-        if clause is None:
-            raise gl.vm.UserError(ERROR_EXPECTED + 'unknown clause: ' + normalized_id)
-        if severity not in SEVERITIES:
-            raise gl.vm.UserError(ERROR_EXPECTED + 'severity must be one of: ' + ', '.join(SEVERITIES))
-        if len(title.strip()) < 4 or len(text.strip()) < 20:
-            raise gl.vm.UserError(ERROR_EXPECTED + 'clause title or text is too short')
-        clause.title = title.strip()[:160]
-        clause.text = text.strip()[:1500]
-        clause.severity = severity
-        self.constitution_version = int(self.constitution_version) + 1
+        self._require_bootstrap('amending the constitution')
+        self._apply_update_clause(clause_id, title, text, severity)
 
     @gl.public.write
     def set_clause_active(self, clause_id: str, active: bool) -> None:
+        """Bootstrap only: after the first proposal, use a set_clause_active action."""
         self._require_owner('amend the constitution')
-        clause = self.clauses.get(clause_id.strip().upper())
-        if clause is None:
-            raise gl.vm.UserError(ERROR_EXPECTED + 'unknown clause: ' + clause_id)
-        clause.active = active
-        self.constitution_version = int(self.constitution_version) + 1
+        self._require_bootstrap('amending the constitution')
+        self._apply_set_clause_active(clause_id, active)
 
     @gl.public.write
     def set_governance(
@@ -887,78 +1054,33 @@ class DaoGuard(gl.contract.Contract):
         override_bps: int,
         max_auto_atto: int,
     ) -> None:
+        """Bootstrap only: after the first proposal, use a set_governance action."""
         self._require_owner('change governance parameters')
-        if quorum_bps < MIN_QUORUM_BPS or quorum_bps > 10000:
-            raise gl.vm.UserError(
-                ERROR_EXPECTED + 'quorum must be between 2000 and 10000 bps'
-            )
-        if approval_bps < 5100 or approval_bps > 10000:
-            raise gl.vm.UserError(ERROR_EXPECTED + 'approval must be between 5100 and 10000 bps')
-        if override_bps < approval_bps or override_bps > 10000:
-            raise gl.vm.UserError(ERROR_EXPECTED + 'override must be between approval and 10000 bps')
-        if max_auto_atto < 0 or max_auto_atto > HARD_MAX_AUTO_ATTO:
-            raise gl.vm.UserError(
-                ERROR_EXPECTED + 'max_auto_atto must be between 0 and 100 GEN'
-            )
-        self.quorum_bps = quorum_bps
-        self.approval_bps = approval_bps
-        self.override_bps = override_bps
-        self.max_auto_atto = max_auto_atto
+        self._require_bootstrap('changing governance parameters')
+        self._apply_set_governance(quorum_bps, approval_bps, override_bps, max_auto_atto)
 
     @gl.public.write
     def set_execution_policy(self, min_approvers: int, timelock_seconds: int) -> None:
-        """Owner may tune execution, but never below two approvers or ten minutes."""
+        """Bootstrap only: execution stays bounded by the hard floors and caps."""
         self._require_owner('change the execution policy')
-        if min_approvers < MIN_APPROVERS_FLOOR or min_approvers > MIN_APPROVERS_CEILING:
-            raise gl.vm.UserError(
-                ERROR_EXPECTED + 'min_approvers must be between '
-                + str(MIN_APPROVERS_FLOOR) + ' and ' + str(MIN_APPROVERS_CEILING)
-            )
-        if timelock_seconds < MIN_TIMELOCK_SECONDS or timelock_seconds > MAX_TIMELOCK_SECONDS:
-            raise gl.vm.UserError(
-                ERROR_EXPECTED + 'timelock_seconds must be between '
-                + str(MIN_TIMELOCK_SECONDS) + ' and ' + str(MAX_TIMELOCK_SECONDS)
-            )
-        self.min_approvers = u256(min_approvers)
-        self.timelock_seconds = u256(timelock_seconds)
+        self._require_bootstrap('changing the execution policy')
+        self._apply_set_execution_policy(min_approvers, timelock_seconds)
 
     # -- roles --------------------------------------------------------------
 
     @gl.public.write
     def add_member(self, address: str, weight: int) -> None:
+        """Bootstrap only: after the first proposal, use an add_member action."""
         self._require_owner('add a member')
-        if weight <= 0 or weight > 1000:
-            raise gl.vm.UserError(ERROR_EXPECTED + 'member weight must be between 1 and 1000')
-        member_address = _parse_address(address, 'member address')
-        existing = self.members.get(member_address)
-        if existing is not None:
-            if existing.active:
-                raise gl.vm.UserError(ERROR_EXPECTED + 'member already active')
-            self.total_weight = int(self.total_weight) + weight
-            existing.weight = weight
-            existing.active = True
-            self.member_count = int(self.member_count) + 1
-            return
-        self.members[member_address] = Member(
-            weight=u256(weight),
-            joined_at=_now_iso(),
-            active=True,
-        )
-        self.member_count = int(self.member_count) + 1
-        self.total_weight = int(self.total_weight) + weight
+        self._require_bootstrap('adding a member')
+        self._apply_add_member(address, weight)
 
     @gl.public.write
     def remove_member(self, address: str) -> None:
+        """Bootstrap only: after the first proposal, use a remove_member action."""
         self._require_owner('remove a member')
-        member_address = _parse_address(address, 'member address')
-        member = self.members.get(member_address)
-        if member is None or not member.active:
-            raise gl.vm.UserError(ERROR_EXPECTED + 'member is not active')
-        if member_address == self.owner:
-            raise gl.vm.UserError(ERROR_EXPECTED + 'the owner cannot be removed')
-        member.active = False
-        self.member_count = int(self.member_count) - 1
-        self.total_weight = int(self.total_weight) - int(member.weight)
+        self._require_bootstrap('removing a member')
+        self._apply_remove_member(address)
 
     @gl.public.write
     def add_guardian(self, address: str) -> None:
@@ -1317,6 +1439,46 @@ class DaoGuard(gl.contract.Contract):
                 ERROR_EXPECTED + 'proposal needs at least '
                 + str(required) + ' distinct approvers'
             )
+        try:
+            actions = json.loads(proposal.actions_json)
+        except ValueError:
+            raise gl.vm.UserError(ERROR_EXPECTED + 'stored actions are not valid JSON')
+        for action in actions:
+            kind = str(action.get('kind', ''))
+            if kind == 'add_member':
+                self._apply_add_member(str(action.get('address', '')), int(action.get('weight', 0)))
+            elif kind == 'remove_member':
+                self._apply_remove_member(str(action.get('address', '')))
+            elif kind == 'add_clause':
+                self._apply_add_clause(
+                    str(action.get('clause_id', '')),
+                    str(action.get('title', '')),
+                    str(action.get('text', '')),
+                    str(action.get('severity', '')),
+                )
+            elif kind == 'update_clause':
+                self._apply_update_clause(
+                    str(action.get('clause_id', '')),
+                    str(action.get('title', '')),
+                    str(action.get('text', '')),
+                    str(action.get('severity', '')),
+                )
+            elif kind == 'set_clause_active':
+                self._apply_set_clause_active(
+                    str(action.get('clause_id', '')), bool(action.get('active', False))
+                )
+            elif kind == 'set_governance':
+                self._apply_set_governance(
+                    int(action.get('quorum_bps', 0)),
+                    int(action.get('approval_bps', 0)),
+                    int(action.get('override_bps', 0)),
+                    int(action.get('max_auto_atto', 0)),
+                )
+            elif kind == 'set_execution_policy':
+                self._apply_set_execution_policy(
+                    int(action.get('min_approvers', 0)),
+                    int(action.get('timelock_seconds', 0)),
+                )
         amount = int(proposal.amount_atto)
         if amount > int(self.treasury_atto):
             raise gl.vm.UserError(ERROR_EXPECTED + 'insufficient treasury balance')
@@ -1366,6 +1528,7 @@ class DaoGuard(gl.contract.Contract):
             'member_count': int(self.member_count),
             'total_weight': int(self.total_weight),
             'proposal_count': int(self.proposal_count),
+            'governance_live': int(self.proposal_count) > 0,
             'review_count': int(self.review_count),
             'treasury_atto': int(self.treasury_atto),
             'frozen': self.frozen,

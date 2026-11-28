@@ -61,6 +61,10 @@ is yours.
 | `override_bps` | 6600 (66%) | 66–80% | supermajority to override an escalation |
 | `max_auto_atto` | 10 GEN | 1–50 GEN | above this, every spend is escalated |
 
+The owner may set these directly only before the first proposal. After that,
+changes travel as `set_governance` proposal actions and need a passed vote plus
+the execution timelock. The same applies to clauses and membership.
+
 Invariants enforced by `set_governance`: `quorum_bps >= 2000`,
 `approval_bps >= 5100`, `override_bps <= 10000`, `override_bps >= approval_bps`,
 and `max_auto_atto <= 100 GEN`.
@@ -73,13 +77,16 @@ but not lower them past the floors.
 
 ## Amendment process
 
-1. Owner drafts the change in the forum and announces the new version.
-2. `add_clause` / `update_clause` / `set_clause_active` bumps
-   `constitution_version`.
-3. Proposals reviewed after the bump use the new text. Each `Review` stores the
-   `constitution_version` it was judged under, so a ruling stays tied to the
-   exact text that produced it.
+1. A member drafts the change in the forum and files a proposal whose actions
+   include `add_clause`, `update_clause` or `set_clause_active`.
+2. The guard reviews the amendment against the constitution in force. Members
+   vote; the change executes only after the timelock.
+3. The amendment bumps `constitution_version`. Proposals reviewed after the
+   bump use the new text; each `Review` stores the version it was judged under,
+   so a ruling stays tied to the exact text that produced it.
 4. Removing a clause is `set_clause_active(id, false)`; ids are never reused.
+5. Before any proposal exists, the owner may seed clauses directly. That setup
+   window closes at the first proposal and never reopens.
 
 ## Appeals
 

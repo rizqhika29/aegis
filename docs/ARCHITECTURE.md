@@ -212,6 +212,29 @@ now        <  created_unix + 14 days
 The timelock is the observation window: guardians can freeze, members can
 react, and the proposer can still cancel. If review never settles, the proposer
 cancels immediately; otherwise anyone retires the proposal after the TTL.
+### Setup boundary
+
+The contract has one deliberate bootstrap window: while proposal_count == 0
+the owner seeds clauses, members and parameters through the direct write
+methods. The first create_proposal closes that window permanently. From then
+on, add_clause, update_clause, set_clause_active, set_governance,
+set_execution_policy, add_member and remove_member revert with
+"requires a passed governance proposal"; the same changes are carried as
+proposal actions:
+
+| Action | Payload |
+|---|---|
+| add_member | address, weight (1-1000) |
+| remove_member | address |
+| add_clause / update_clause | clause_id, title, text, severity |
+| set_clause_active | clause_id, active |
+| set_governance | quorum_bps, approval_bps, override_bps, max_auto_atto |
+| set_execution_policy | min_approvers, timelock_seconds |
+
+Actions are normalized and range-checked at proposal creation, so a proposal
+cannot carry a malformed governance action that the guard never saw. Execution
+re-validates each action against current state and applies them in order before
+crediting any transfer; one bad action reverts the whole execution.
 
 ## 6. Treasury model
 
@@ -220,6 +243,7 @@ deposit()  [payable]  treasury_atto += gl.message.value
 execute()             requires approved + not frozen + amount <= treasury
                       + approvers >= min_approvers
                       + timelock elapsed, proposal not expired/cancelled
+                      apply governance actions (member/clause/parameter)
                       treasury_atto -= amount
                       claims[recipient] += amount
 claim()               requires claims[sender] > 0 and not frozen
@@ -263,7 +287,8 @@ between.
 | Evidence mutation | Swap page content between leader and validators | each validator re-fetches and must reproduce the per-URL manifest/digest | both sides could be served the same poisoned page |
 | Replay/duplicate review | Re-review to flip a verdict | one review per proposal, append-only records | none |
 | Unauthorized review trigger | Any member burns fees or re-starts a review | proposer or guardian only, once per proposal | proposer key loss is covered by the guardian |
-| Unauthorized amendments | Non-owner changes clauses | owner-only, validated severities | owner key compromise |
+| Unauthorized amendments | Non-owner changes clauses | owner-only during setup; afterwards only a reviewed, voted, timelocked proposal action | owner can seed the rules before launch |
+| Post-launch operator capture | Owner adds voters or rewrites rules after the DAO is live | first proposal closes the owner path; membership/clause/parameter changes are proposal actions | bootstrap window is trust-on-deploy; a voting majority can still amend |
 | Guardian abuse | Freeze to block governance | owner-only unfreeze; freeze is visible | temporary liveness loss |
 | Transfer failure | Recipient reverts or out-of-gas | pull claims, per-address claim record, two-step surplus-capped recovery | recovery needs both owner and guardian |
 | Integer abuse | Negative/overflow amounts | u256 + explicit validation | none found |
@@ -286,8 +311,8 @@ after it.
 
 Reasonable next steps without changing the safety model:
 
-- **Multi-action execution**: extend `actions_json` and the executor to batch
-  transfers; keep the sum check.
+- **Batch transfers**: allow several transfers in one proposal while keeping the
+  sum check against `amount_atto`.
 - **Guardian supermajority freeze**: require M-of-N guardians to freeze, owner
   still unfreezes.
 - **Delegation**: store delegates per address and resolve weight at vote time.
@@ -301,8 +326,9 @@ model, and every ruling is stored with enough context to reproduce it.
 
 | Area | Direct-mode coverage |
 |---|---|
-| Constitution | defaults, add/update/deactivate, duplicates, severity, owner-only, versioning |
-| Membership | weights, duplicates, removal, owner protection, guardian lifecycle |
+| Constitution | defaults, add/update/deactivate, duplicates, severity, owner-only during setup, versioning |
+| Membership | weights, duplicates, removal, owner protection, guardian lifecycle, owner path closed after the first proposal |
+| Governance actions | add/remove member, add/update/deactivate clause, set governance, set execution policy through a reviewed, voted, timelocked proposal; malformed actions rejected at creation; a lone member cannot execute an amendment |
 | Proposals | ids/pagination, title/summary/category/amount, actions, evidence, recipient, non-member |
 | Guard review | allow, veto with clauses, insufficient treasury, above limit, injection, missing/unreachable evidence, append-only reviews, validator agree/disagree/error, evidence-manifest binding, mutated-body rejection, exact veto-set match, review caller authorization |
 | Voting | weights, double vote, vote change, quorum, approved/rejected, override threshold |
@@ -320,11 +346,14 @@ review under consensus, voting and deposit accounting.
   and the treasury ledger; owner calls `unfreeze()` when safe.
 - **Bad ruling**: proposer appeals once with new evidence. Guardians cannot
   override a veto; only the appeal path can.
-- **Threshold changes**: `set_governance` is owner-only and hard-capped
-  (`override >= approval >= 51%`, `quorum >= 20%`, `max_auto_atto <= 100 GEN`).
-  The caps are constants, not policy: an owner cannot raise the auto-approval
-  ceiling or lower quorum past them. Announce changes before use so members can
-  react.
+- **Threshold changes**: before the first proposal the owner may call
+  `set_governance` directly; afterwards the change is a proposal action. Either
+  way it is hard-capped (`override >= approval >= 51%`, `quorum >= 20%`,
+  `max_auto_atto <= 100 GEN`). The caps are constants, not policy: no vote can
+  raise the auto-approval ceiling or lower quorum past them.
+- **Membership changes after launch**: submit an `add_member` or
+  `remove_member` action in a proposal. The guard reviews the rationale, the
+  vote must pass, and the timelock applies before the roster changes.
 - **Bounced claim**: read `get_claim_recovery(account)`; when
   `surplus_atto >= last_claim_atto`, the owner requests recovery and a guardian
   confirms it. Delivered claims leave no surplus and cannot be re-credited.
@@ -332,9 +361,9 @@ review under consensus, voting and deposit accounting.
   `cancel_proposal(id)` and resubmits with evidence that resolves. After 14 days
   anyone can call `expire_proposal(id)`. Neither path moves treasury value.
 - **Execution policy**: `set_execution_policy(min_approvers, timelock_seconds)`
-  is owner-only but cannot go below 2 approvers or 10 minutes, and cannot
-  exceed 20 approvers or 7 days. Setting it higher is safe; lowering it is
-  bounded by those constants.
+  is a setup write or a proposal action, and cannot go below 2 approvers or 10
+  minutes, nor exceed 20 approvers or 7 days. Setting it higher is safe;
+  lowering it is bounded by those constants.
 - **Migration**: deploy a new contract, migrate treasury via an approved
   proposal that credits claims, and publish the new address in the charter.
 
@@ -349,11 +378,15 @@ review under consensus, voting and deposit accounting.
   execution.
 - Claims are pull-based and single-shot: a bounce is recoverable only while the
   returned value is visible as surplus and before the claim record is reused.
-- A single key cannot execute a payout, but it can still shape the
-  membership: the owner adds members, so a compromised owner can create a
-  second account it controls. The two-approver floor and timelock make that
-  collusion explicit and auditable; they cannot prove independence. Deploy with
-  at least three independent members and a guardian that is not the proposer.
+- Deployment is trust-on-deploy. During setup the owner seeds the constitution,
+  members and parameters, so a compromised deployer can create accounts it
+  controls before the first proposal. Launch promptly: the first proposal closes
+  that path permanently, after which membership and rules need a passed
+  proposal. No contract can prove that voters are independent; deploy with at
+  least three independent members and a guardian that is not the proposer.
+- A voting majority can still amend the constitution through proposals. The
+  guard and the timelock make amendments slow and public; they do not make a
+  majority benign.
 - Execution requires the timelock to elapse in real time. Direct tests advance
   the VM clock; on a live network the default one-hour wait is unavoidable.
 - No upgrade proxy: fixes require a migration.

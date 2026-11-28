@@ -65,6 +65,13 @@ stays deterministic and outranks the model.
    distinct yes-voters, waits a timelock (default 1 hour, floor 10 minutes), and
    only works while the proposal is younger than 14 days. A proposal stuck in
    review can be cancelled by its proposer; anyone may expire it after the TTL.
+8. **Setup powers end at launch.** While no proposal exists, the owner can seed
+   the constitution, members and parameters. The first `create_proposal`
+   freezes that path permanently: amendments, membership changes and parameter
+   updates then travel as proposal actions (`add_clause`, `update_clause`,
+   `set_clause_active`, `add_member`, `remove_member`, `set_governance`,
+   `set_execution_policy`), so they need guard review, a passed vote and the
+   execution timelock before they touch state.
 
 ## Contract API
 
@@ -72,10 +79,10 @@ stays deterministic and outranks the model.
 |---|---|---|---|
 | `deposit()` | payable write | anyone | fund the treasury |
 | `claim()` | write | beneficiary | withdraw an executed payout |
-| `add_clause / update_clause / set_clause_active` | write | owner | amend the constitution |
-| `set_governance(quorum, approval, override, max_auto)` | write | owner | tune thresholds inside hard caps (quorum >= 20%, max_auto <= 100 GEN) |
-| `set_execution_policy(min_approvers, timelock_seconds)` | write | owner | tune execution inside hard caps (>= 2 approvers, >= 10 min) |
-| `add_member / remove_member` | write | owner | manage weighted membership |
+| `add_clause / update_clause / set_clause_active` | write | owner (setup only) | amend the constitution before the first proposal; afterwards use proposal actions |
+| `set_governance(quorum, approval, override, max_auto)` | write | owner (setup only) | tune thresholds inside hard caps (quorum >= 20%, max_auto <= 100 GEN) |
+| `set_execution_policy(min_approvers, timelock_seconds)` | write | owner (setup only) | tune execution inside hard caps (>= 2 approvers, >= 10 min) |
+| `add_member / remove_member` | write | owner (setup only) | seed weighted membership before the first proposal; afterwards use proposal actions |
 | `add_guardian / remove_guardian` | write | owner | manage the guardian council |
 | `create_proposal(...)` | write | member | submit a treasury/policy proposal |
 | `review_proposal(id)` | write | proposer or guardian | run the guard review (once) |
@@ -84,7 +91,7 @@ stays deterministic and outranks the model.
 | `confirm_claim_recovery(account)` | write | guardian | re-credit the recorded claim |
 | `vote(id, support)` | write | member | weighted vote, changeable |
 | `finalize(id)` | write | anyone | check quorum + approval threshold |
-| `execute(id)` | write | anyone | credit an approved payout after timelock and >= 2 approvers |
+| `execute(id)` | write | anyone | apply approved actions (payout and/or governance) after timelock and >= 2 approvers |
 | `cancel_proposal(id)` | write | proposer | withdraw a proposal before execution |
 | `expire_proposal(id)` | write | anyone | retire a proposal after the 14-day TTL |
 | `freeze(reason) / unfreeze()` | write | guardian / owner | emergency controls |
@@ -100,6 +107,13 @@ pending ──review──▶ allowed ──vote+finalize──▶ approved ─�
    ├──▶ cancelled  (proposer, before execution)
    └──▶ expired    (anyone, after 14 days)
 ```
+
+`execute` applies every action in the proposal: `transfer` credits the
+recipient's claim, while `add_member`, `remove_member`, `add_clause`,
+`update_clause`, `set_clause_active`, `set_governance` and
+`set_execution_policy` mutate governance state under the same review, vote and
+timelock. Malformed governance actions are rejected when the proposal is
+created, so a proposal can never carry an action the guard did not see.
 
 ## Repository layout
 
@@ -176,10 +190,12 @@ Copy-Item .env.example .env   # then set GENLAYER_PRIVATE_KEY
 python deploy/deploy_dao.py --network testnet_bradbury --name "My DAO"
 ```
 
-The script prints the contract address. After deploying, add at least one more
+The script prints the contract address. During setup, add at least one more
 member (`add_member`) before any payout: execution requires two distinct
 approvers, so a fresh single-member DAO can review and vote but cannot move
-funds. On Studio you can also paste
+funds. Then file a first proposal (a policy note is enough) to close the setup
+window; from that point membership and rules can only change through a reviewed,
+voted and timelocked proposal. On Studio you can also paste
 `contracts/dao_guard.py` into the Studio deploy screen; the pinned header is
 already correct for Studio and Testnet Bradbury Phase 3.
 
@@ -194,6 +210,7 @@ already correct for Studio and Testnet Bradbury Phase 3.
 | Unauthorized review trigger | nondeterministic review is restricted to the proposer or a guardian |
 | Evidence mutation | per-URL sha256 manifest must reproduce across validators; a swapped page fails consensus |
 | Silent rule bypass | deterministic overrides always applied after the model returns |
+| Operator rewrites rules or mints voters after launch | setup powers end at the first proposal; later amendments and membership changes are proposal actions that need review, a passed vote and the timelock |
 | Unauthorized spending | weighted vote + quorum + threshold, guardian freeze (halts proposal creation, voting and execution) |
 | Single-key payout | at least two distinct yes-voters, enforced at execution |
 | Rushed execution | timelock after finalization (default 1 hour, hard floor 10 minutes) |
@@ -206,7 +223,7 @@ the reasoning behind each boundary.
 
 ## Status
 
-Tested in direct mode with mocked web/LLM (95 tests) and linted/validated with
+Tested in direct mode with mocked web/LLM (101 tests) and linted/validated with
 `genvm-lint` against the pinned v0.4 runner. The five consensus tests in
 `tests/integration` deploy the contract, write state, vote and run a real
 web/LLM guard review; all five pass on GenLayer's Studio network. Localnet
@@ -214,10 +231,12 @@ remains the recommended dev loop once Docker Desktop is available (see
 [Networks](#networks)).
 
 **Trust model.** The guard limits what the *model* and the *numbers* can do; it
-does not make one key trustworthy. Two distinct approving members and the
-timelock stop a single key from moving funds, but the owner can still add a
-second account it controls. Deploy with at least three independent members,
-keep the guardian separate from the proposer, and treat `max_auto_atto`
-(hard-capped at 100 GEN) as the blast radius for a single bad review. This
-repository ships the contract and tooling only; there is no frontend to confuse
-accepted with finalized transactions.
+does not make one key trustworthy. Deployment is trust-on-deploy: the owner
+seeds the constitution, members and parameters, so seed independent members and
+file the first proposal promptly. After that, a single key cannot add voters,
+rewrite clauses or move thresholds: those actions need guard review, a passed
+vote and the timelock. Whoever holds a majority of the voting weight can still
+pass proposals, so keep the guardian separate from the proposer and treat
+`max_auto_atto` (hard-capped at 100 GEN) as the blast radius for a single bad
+review. This repository ships the contract and tooling only; there is no
+frontend to confuse accepted with finalized transactions.
