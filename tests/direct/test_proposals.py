@@ -78,6 +78,53 @@ def test_non_positive_transfer_reverts(dao, direct_vm, direct_owner):
         )
 
 
+def test_transfer_action_must_target_recipient(dao, direct_vm, direct_owner, direct_alice):
+    with direct_vm.expect_revert("target the proposal recipient"):
+        make_proposal(
+            dao,
+            direct_vm,
+            direct_owner,
+            recipient=direct_owner,
+            actions_json=make_actions(GEN, direct_alice.as_hex),
+            amount=GEN,
+        )
+
+
+def test_transfer_action_must_sum_to_amount(dao, direct_vm, direct_owner):
+    with direct_vm.expect_revert("sum to the proposal amount"):
+        make_proposal(
+            dao,
+            direct_vm,
+            direct_owner,
+            recipient=direct_owner,
+            actions_json=make_actions(GEN, direct_owner.as_hex),
+            amount=2 * GEN,
+        )
+
+
+def test_transfer_to_zero_address_reverts(dao, direct_vm, direct_owner):
+    with direct_vm.expect_revert("zero address"):
+        make_proposal(
+            dao,
+            direct_vm,
+            direct_owner,
+            recipient=direct_owner,
+            actions_json=make_actions(GEN, "0x" + "0" * 40),
+            amount=GEN,
+        )
+
+
+def test_amount_without_transfer_reverts(dao, direct_vm, direct_owner):
+    with direct_vm.expect_revert("requires a matching transfer action"):
+        make_proposal(
+            dao,
+            direct_vm,
+            direct_owner,
+            actions_json='[{"kind": "policy", "note": "Publish the audit summary"}]',
+            amount=GEN,
+        )
+
+
 def test_invalid_evidence_reverts(dao, direct_vm, direct_owner):
     with direct_vm.expect_revert("must be http(s) URLs"):
         make_proposal(dao, direct_vm, direct_owner, evidence=["ftp://dao.example.org/report"])

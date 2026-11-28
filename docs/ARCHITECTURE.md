@@ -87,15 +87,19 @@ other's record.
 
 ### 3.2 Deterministic pre-checks
 
+Creation binds every transfer action to the proposal recipient and requires the
+action amounts to sum exactly to `amount_atto`; a zero recipient is rejected.
+The flags below are defense in depth for malformed or legacy state.
+
 | Flag | Condition | Effect |
 |---|---|---|
 | `NO_EVIDENCE` | no evidence URLs | `ALLOW` → `ESCALATE` |
 | `THIN_RATIONALE` | summary < 80 chars (creation blocks this) | informational |
 | `INVALID_ACTIONS` | actions JSON not a non-empty array of objects | force `VETO` |
-| `ACTION_AMOUNT_MISMATCH` | transfer total > proposal amount | informational |
+| `ACTION_AMOUNT_MISMATCH` | transfer total != proposal amount | force `VETO` |
 | `INSUFFICIENT_TREASURY` | amount > treasury | force `VETO` |
 | `ABOVE_AUTO_LIMIT` | amount > `max_auto_atto` | `ALLOW` → `ESCALATE` |
-| `ZERO_RECIPIENT` | zero address with amount > 0 | informational |
+| `ZERO_RECIPIENT` | zero address with amount > 0 | force `VETO` |
 | `PROMPT_INJECTION` | heuristic pattern hit in title/summary/actions | `ALLOW` → `ESCALATE` |
 | `EVIDENCE_UNREACHABLE` | all URLs failed to fetch | `ALLOW` → `ESCALATE` |
 | `MODEL_INJECTION_FLAG` | model set `injection_detected` | `ALLOW` → `ESCALATE` |
@@ -311,8 +315,9 @@ after it.
 
 Reasonable next steps without changing the safety model:
 
-- **Batch transfers**: allow several transfers in one proposal while keeping the
-  sum check against `amount_atto`.
+- **Multi-recipient batches**: today every transfer action must share one
+  recipient and sum to `amount_atto`; a batch payout would need its own
+  per-recipient accumulator and guard review of the whole recipient set.
 - **Guardian supermajority freeze**: require M-of-N guardians to freeze, owner
   still unfreezes.
 - **Delegation**: store delegates per address and resolve weight at vote time.
@@ -350,7 +355,7 @@ review under consensus, voting and deposit accounting.
   `set_governance` directly; afterwards the change is a proposal action. Either
   way it is hard-capped (`override >= approval >= 51%`, `quorum >= 20%`,
   `max_auto_atto <= 100 GEN`). The caps are constants, not policy: no vote can
-  raise the auto-approval ceiling or lower quorum past them.
+  raise the escalation ceiling or lower quorum past them.
 - **Membership changes after launch**: submit an `add_member` or
   `remove_member` action in a proposal. The guard reviews the rationale, the
   vote must pass, and the timelock applies before the roster changes.

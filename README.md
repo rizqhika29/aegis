@@ -112,8 +112,11 @@ pending ──review──▶ allowed ──vote+finalize──▶ approved ─�
 recipient's claim, while `add_member`, `remove_member`, `add_clause`,
 `update_clause`, `set_clause_active`, `set_governance` and
 `set_execution_policy` mutate governance state under the same review, vote and
-timelock. Malformed governance actions are rejected when the proposal is
-created, so a proposal can never carry an action the guard did not see.
+timelock. A transfer action must name the same recipient as the proposal and
+its amounts must sum exactly to the proposal amount, so execution can never pay
+an address the guard did not review. Malformed actions are rejected when the
+proposal is created, so a proposal can never carry an action the guard did not
+see.
 
 ## Repository layout
 
@@ -125,6 +128,7 @@ deploy/deploy_dao.py            deploy from the CLI with genlayer-py
 scripts/                        localnet, integration and devnet helpers
 docs/ARCHITECTURE.md            design, storage layout, threat model
 docs/CONSTITUTION.md            sample charter and governance parameters
+frontend/                       zero-dependency demo console (no build step)
 .claude/skills/                 vendored GenLayer skills (contracts, lint, tests)
 ```
 
@@ -147,6 +151,28 @@ pytest tests/direct -q
 
 Direct mode needs the GenVM bundle once (~310 MB, cached under
 `~\.cache\gltest-direct`). Pinning `GENVM_VERSION` keeps runs reproducible.
+
+## Frontend
+
+The console in `frontend/` is a static, zero-dependency SPA: plain HTML, CSS and
+vanilla ES modules, with hash routing and an inline SVG chart. There is no npm
+install and no build step.
+
+```powershell
+# from the repository root
+.\.venv\Scripts\python.exe -m http.server 8080 --directory frontend
+# open http://localhost:8080
+```
+
+Pages: landing, dashboard, proposals and proposal detail, treasury, council,
+constitution, guard console and settings. Every mutation runs against a
+`localStorage` demo store that mirrors the contract's gates (guard review →
+weighted vote → two approvers → timelock → execute, guardian freeze and
+owner-only unfreeze). The header and settings page label the demo explicitly;
+demo state is volatile and can be reset from Settings. The static demo does not
+bundle a wallet or a contract bridge; it is a product walkthrough, not a
+custody surface. See [frontend/README.md](frontend/README.md) for routes and
+demo limitations.
 
 ## Networks
 
@@ -223,7 +249,7 @@ the reasoning behind each boundary.
 
 ## Status
 
-Tested in direct mode with mocked web/LLM (101 tests) and linted/validated with
+Tested in direct mode with mocked web/LLM (106 tests) and linted/validated with
 `genvm-lint` against the pinned v0.4 runner. The five consensus tests in
 `tests/integration` deploy the contract, write state, vote and run a real
 web/LLM guard review; all five pass on GenLayer's Studio network. Localnet

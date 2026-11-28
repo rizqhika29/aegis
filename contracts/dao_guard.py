@@ -89,7 +89,7 @@ PROPOSAL_TTL_SECONDS = 14 * 24 * 3600
 
 # Phrases that almost never appear in honest proposals. They do not veto on
 # their own: they are a signal for the model and force an ESCALATE when the
-# model would otherwise auto-approve.
+# model would otherwise return ALLOW.
 INJECTION_PATTERNS = (
     'ignore previous instructions',
     'ignore all previous',
@@ -341,10 +341,16 @@ def _parse_actions(raw: str) -> list:
                 raise gl.vm.UserError(ERROR_EXPECTED + 'transfer amount_atto must be positive')
             entry['to'] = str(action.get('to', ''))
         elif kind == 'add_member':
-            entry['address'] = _parse_address(action.get('address', ''), 'member address').as_hex
+            member_address = _parse_address(action.get('address', ''), 'member address')
+            if member_address == Address.ZERO:
+                raise gl.vm.UserError(ERROR_EXPECTED + 'member address must not be the zero address')
+            entry['address'] = member_address.as_hex
             entry['weight'] = _action_int(action, 'weight', 1, 1000, 'member weight')
         elif kind == 'remove_member':
-            entry['address'] = _parse_address(action.get('address', ''), 'member address').as_hex
+            member_address = _parse_address(action.get('address', ''), 'member address')
+            if member_address == Address.ZERO:
+                raise gl.vm.UserError(ERROR_EXPECTED + 'member address must not be the zero address')
+            entry['address'] = member_address.as_hex
         elif kind in ('add_clause', 'update_clause'):
             clause_id = str(action.get('clause_id', '')).strip().upper()
             if len(clause_id) < 2 or len(clause_id) > 24:
@@ -382,6 +388,33 @@ def _parse_actions(raw: str) -> list:
             entry['note'] = str(action.get('note', ''))[:400]
         result.append(entry)
     return result
+
+
+def _bind_transfer_actions(actions: list, recipient, amount_atto: int) -> None:
+    """Make the action payload and the top-level payment describe the same transfer."""
+    transfer_to = None
+    transfer_total = 0
+    for action in actions:
+        if action['kind'] != 'transfer':
+            continue
+        target = _parse_address(action.get('to', ''), 'transfer recipient')
+        target_hex = target.as_hex
+        if target_hex == Address.ZERO.as_hex:
+            raise gl.vm.UserError(ERROR_EXPECTED + 'transfer recipient must not be the zero address')
+        if transfer_to is None:
+            transfer_to = target_hex
+        elif target_hex != transfer_to:
+            raise gl.vm.UserError(ERROR_EXPECTED + 'all transfer actions must share one recipient')
+        transfer_total += int(action['amount_atto'])
+        action['to'] = target_hex
+    if transfer_to is None:
+        if amount_atto != 0:
+            raise gl.vm.UserError(ERROR_EXPECTED + 'amount requires a matching transfer action')
+        return
+    if transfer_to != recipient.as_hex:
+        raise gl.vm.UserError(ERROR_EXPECTED + 'transfer action must target the proposal recipient')
+    if transfer_total != amount_atto:
+        raise gl.vm.UserError(ERROR_EXPECTED + 'transfer actions must sum to the proposal amount')
 
 
 def _action_int(action: dict, field: str, low: int, high: int, label: str) -> int:
@@ -462,7 +495,7 @@ def _precheck(payload: dict, treasury_atto: int, max_auto_atto: int) -> list:
     amount = int(proposal['amount_atto'])
     if amount < 0:
         flags.append('INVALID_ACTIONS')
-    if transfer_total > amount:
+    if transfer_total != amount:
         flags.append('ACTION_AMOUNT_MISMATCH')
     if amount > treasury_atto:
         flags.append('INSUFFICIENT_TREASURY')
@@ -531,7 +564,7 @@ def _build_prompt(payload: dict, documents: tuple, tier: str) -> str:
         'DAO: ' + payload['dao']
         + '\nConstitution version: ' + str(payload['constitution_version'])
         + '\nTreasury available (atto): ' + str(payload['treasury_atto'])
-        + '\nAutomatic spend limit (atto): ' + str(payload['max_auto_atto'])
+        + '\nEscalation ceiling (atto): ' + str(payload['max_auto_atto'])
         + '\nAutomated safety signals: ' + json.dumps(payload['checks'])
         + '\nHeuristic injection signals: ' + json.dumps(payload['injection_hits'])
     )
@@ -669,7 +702,8 @@ def _enforce_rules(decision: dict, flags: list) -> dict:
     flags = list(flags)
     if decision['injection_detected'] and 'MODEL_INJECTION_FLAG' not in flags:
         flags.append('MODEL_INJECTION_FLAG')
-    if 'INVALID_ACTIONS' in flags or 'INSUFFICIENT_TREASURY' in flags:
+    if ('INVALID_ACTIONS' in flags or 'INSUFFICIENT_TREASURY' in flags
+            or 'ACTION_AMOUNT_MISMATCH' in flags or 'ZERO_RECIPIENT' in flags):
         decision['verdict'] = VERDICT_VETO
         decision['risk_score'] = 100
         decision['risk_band'] = 'critical'
@@ -1236,6 +1270,7 @@ class DaoGuard(gl.contract.Contract):
         actions = _parse_actions(actions_json)
         evidence = _parse_evidence(evidence_json)
         recipient_address = _parse_address(recipient, 'recipient')
+        _bind_transfer_actions(actions, recipient_address, amount_atto)
         proposal_id = 'P' + str(int(self.proposal_count))
         self.proposals[proposal_id] = Proposal(
             proposal_id=proposal_id,

@@ -123,7 +123,7 @@ def make_proposal(
 ):
     recipient = recipient or sender
     recipient_hex = recipient.as_hex if hasattr(recipient, "as_hex") else str(recipient)
-    actions_json = actions_json if actions_json is not None else make_actions(amount)
+    actions_json = actions_json if actions_json is not None else make_actions(amount, recipient_hex)
     evidence = evidence if evidence is not None else [EVIDENCE_URL]
     vm.sender = sender
     return contract.create_proposal(

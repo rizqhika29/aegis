@@ -120,7 +120,7 @@ def test_member_and_governance_writes(gl_client, default_account):
 def test_proposal_creation_and_validation(gl_client, default_account):
     dao = _setup(gl_client, default_account, "Proposal DAO")
     actions = json.dumps(
-        [{"kind": "transfer", "recipient": default_account.address, "amount_atto": 2 * 10**18}]
+        [{"kind": "transfer", "to": default_account.address, "amount_atto": 2 * 10**18}]
     )
     _transact(
         gl_client,
@@ -143,13 +143,14 @@ def test_proposal_creation_and_validation(gl_client, default_account):
     proposal = dao.get_proposal(args=[proposals[0]]).call()
     assert proposal["status"] == "pending"
     assert proposal["amount_atto"] == 2 * 10**18
+    assert proposal["actions"][0]["to"].lower() == default_account.address.lower()
     assert proposal["category"] == "treasury"
 
 
 def test_guard_review_runs_under_consensus(gl_client, default_account):
     dao = _setup(gl_client, default_account, "Consensus DAO")
     actions = json.dumps(
-        [{"kind": "transfer", "recipient": default_account.address, "amount_atto": 10**18}]
+        [{"kind": "transfer", "to": default_account.address, "amount_atto": 10**18}]
     )
     _transact(
         gl_client,
@@ -203,7 +204,7 @@ def test_guardian_freeze_blocks_writes(gl_client, default_account):
     assert dao.get_stats().call()["frozen"] is True
 
     actions = json.dumps(
-        [{"kind": "transfer", "recipient": default_account.address, "amount_atto": 10**18}]
+        [{"kind": "transfer", "to": default_account.address, "amount_atto": 10**18}]
     )
     blocked = False
     try:

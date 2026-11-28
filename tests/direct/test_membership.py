@@ -52,6 +52,17 @@ def test_owner_cannot_be_removed(dao, direct_vm, direct_owner):
         dao.remove_member(direct_owner.as_hex)
 
 
+def test_zero_member_address_action_reverts(dao, direct_vm, direct_owner):
+    with direct_vm.expect_revert("zero address"):
+        make_proposal(
+            dao,
+            direct_vm,
+            direct_owner,
+            actions_json='[{"kind": "add_member", "address": "0x' + '0' * 40 + '", "weight": 1}]',
+            amount=0,
+        )
+
+
 def test_guardian_lifecycle(dao, direct_vm, direct_alice, direct_owner):
     direct_vm.sender = direct_alice
     with direct_vm.expect_revert("only the owner"):
