@@ -127,10 +127,20 @@ export async function writeContract(functionName, args, options) {
     };
     if (estimate.messageAllocations) fees.messageAllocations = estimate.messageAllocations;
   } catch (err) {
-    // Fall back to sending without prebuilt fees; SDK/network may still handle it
-    console.warn('Fee estimation failed, sending without explicit fees:', err);
+    console.warn('Fee estimation for write failed, trying generic estimate:', err);
+    try {
+      const generic = await client.estimateTransactionFees({});
+      fees = {
+        distribution: generic.distribution,
+        feeValue: generic.feeValue
+      };
+      if (generic.messageAllocations) fees.messageAllocations = generic.messageAllocations;
+    } catch (err2) {
+      console.error('Generic fee estimation failed:', err2);
+      throw new Error('Could not estimate transaction fees: ' + normalizeError(err));
+    }
   }
-  const txHash = await client.writeContract(Object.assign({}, write, fees ? { fees: fees } : {}));
+  const txHash = await client.writeContract(Object.assign({}, write, { fees: fees }));
   emit('aegis:tx', { hash: txHash, functionName: functionName, status: 'submitted' });
 
   let receipt;
