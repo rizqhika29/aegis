@@ -11,7 +11,6 @@ import * as treasuryPage from './pages/treasury.js';
 import * as membersPage from './pages/members.js';
 import * as constitutionPage from './pages/constitution.js';
 import * as guardPage from './pages/guard.js';
-import * as settingsPage from './pages/settings.js';
 
 const root = document.getElementById('root');
 
@@ -21,8 +20,7 @@ const TITLES = {
   treasury: 'Treasury',
   members: 'Council',
   constitution: 'Constitution',
-  guard: 'Guard console',
-  settings: 'Settings'
+  guard: 'Guard console'
 };
 
 function brand() {
@@ -63,16 +61,13 @@ function sidebar(route, state) {
       '<div class="nav-group"><div class="nav-label">Assets</div>' +
         navItem('#/treasury', 'Treasury', 'vault', active === 'treasury') +
       '</div>' +
-      '<div class="nav-group"><div class="nav-label">Workspace</div>' +
-        navItem('#/settings', 'Settings', 'settings', active === 'settings') +
-      '</div>' +
+
     '</nav>' +
     '<div class="side-spacer"></div>' +
     '<div class="side-guard"><div class="top"><span class="live-dot"></span>' + (state.loading ? 'Syncing onchain...' : (state.error ? 'Onchain sync issue' : 'Onchain connected')) + '</div>' +
-      '<p>Vault ' + (state.treasury.frozen ? 'frozen' : 'open') + '. ' + (hasContract() ? 'Contract ' + shortAddr(state.dao.contract) : 'Set contract in Settings.') + '</p>' +
+      '<p>Vault ' + (state.treasury.frozen ? 'frozen' : 'open') + '. Contract ' + shortAddr(state.dao.contract) + '</p>' +
       '<div class="weight-bar meter"><i style="width:100%"></i></div></div>' +
-    '<div class="side-foot"><span class="side-net"><span class="net-dot"></span>' + esc(state.dao.network || getConfig().network) + '</span>' +
-      '<a href="#/settings" aria-label="Settings">' + icon('settings') + '</a></div>' +
+    '<div class="side-foot"><span class="side-net"><span class="net-dot"></span>' + esc(state.dao.network || getConfig().network) + '</span></div>' +
   '</aside>';
 }
 
@@ -111,8 +106,7 @@ function openSearch() {
     { href: '#/guard', label: 'Guard console', meta: 'Rulings and evidence' },
     { href: '#/constitution', label: 'Constitution', meta: 'Clauses and amendments' },
     { href: '#/members', label: 'Council', meta: 'Members and guardians' },
-    { href: '#/treasury', label: 'Treasury', meta: 'Vault and claims' },
-    { href: '#/settings', label: 'Settings', meta: 'Connection and wallet' }
+    { href: '#/treasury', label: 'Treasury', meta: 'Vault and claims' }
   ];
   const pages = links.map(function (l) {
     return '<a class="search-result" href="' + l.href + '" data-result><span class="act-ic mint">' + icon('arrow') + '</span>' +
@@ -179,11 +173,10 @@ function openConnect() {
       '<div class="field"><label>Network</label><div class="digest-line"><span class="ok"></span><span>' + esc(getConfig().network) + '</span></div></div>' +
       '<div class="field"><label>Contract address</label><div class="digest-line"><span class="ok"></span><span>' + esc(state.dao.contract || 'Not configured') + '</span></div></div>' +
       '<div class="field"><label>Account</label><div class="digest-line"><span class="ok"></span><span>' + esc(acct || 'Not connected') + '</span></div></div>' +
-      (!hasContract() ? '<div class="note">' + icon('alert') + '<span>Set a deployed DaoGuard contract address in Settings before sending transactions.</span></div>' : '') +
+
       '<div class="note mint">' + icon('shield') + '<span>Writes go onchain through GenLayer. Read data is fetched directly from the contract.</span></div>' +
     '</div>',
     footer: (connected ? '<button class="btn btn-quiet" type="button" data-disconnect>Disconnect</button>' : '') +
-      '<a class="btn btn-quiet" href="#/settings">Settings</a>' +
       '<button class="btn btn-primary" type="button" data-connect-wallet>' + (connected ? 'Reconnect' : 'Connect wallet') + '</button>',
     onMount: function (backdrop, close) {
       const btn = backdrop.querySelector('[data-connect-wallet]');
@@ -229,7 +222,6 @@ function renderRoute(scroll) {
     else if (route.name === 'members') { page = membersPage; html = membersPage.render(); document.title = 'Council · Aegis'; }
     else if (route.name === 'constitution') { page = constitutionPage; html = constitutionPage.render(); document.title = 'Constitution · Aegis'; }
     else if (route.name === 'guard') { page = guardPage; html = guardPage.render(); document.title = 'Guard console · Aegis'; }
-    else if (route.name === 'settings') { page = settingsPage; html = settingsPage.render(); document.title = 'Settings · Aegis'; }
     else { window.location.hash = '#/dashboard'; return; }
 
     root.innerHTML = shell(route, html);

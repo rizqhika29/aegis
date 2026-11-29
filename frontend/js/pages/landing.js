@@ -188,8 +188,8 @@ export function render() {
         '<p class="small muted" style="margin-top:14px;max-width:280px">Constitutional guardrails for on-chain treasuries. Built on GenLayer intelligent contracts.</p></div>' +
         '<div class="footer-cols">' +
           '<div class="footer-col"><h5>Product</h5><a href="#/dashboard">Dashboard</a><a href="#/proposals">Proposals</a><a href="#/treasury">Treasury</a><a href="#/members">Council</a></div>' +
-          '<div class="footer-col"><h5>Guard</h5><a href="#/guard">Review console</a><a href="#/constitution">Constitution</a><a href="#/settings">Settings</a></div>' +
-          '<div class="footer-col"><h5>Project</h5><a href="https://docs.genlayer.com/" target="_blank" rel="noreferrer">GenLayer docs</a><a href="#guard">Architecture</a><a href="#/settings">Contract</a></div>' +
+          '<div class="footer-col"><h5>Guard</h5><a href="#/guard">Review console</a><a href="#/constitution">Constitution</a><a href="#/treasury">Treasury</a></div>' +
+          '<div class="footer-col"><h5>Project</h5><a href="https://docs.genlayer.com/" target="_blank" rel="noreferrer">GenLayer docs</a><a href="#guard">Architecture</a><a href="#/dashboard">Console</a></div>' +
         '</div>' +
       '</div>' +
       '<div class="footer-note"><span>AEGIS · PRIVATE TREASURY, PUBLIC RULES</span><span>GENLAYER v0.4 · ONCHAIN CONSOLE</span></div>' +

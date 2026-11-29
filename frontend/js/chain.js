@@ -10,31 +10,13 @@ const CHAINS = {
   testnet_bradbury: { chain: testnetBradbury, name: 'testnet_bradbury', id: testnetBradbury.id }
 };
 
-const CONFIG_KEY = 'aegis.config.v1';
+const HARDCODED_CONTRACT = '0xf19cb17488faC0b3eeA3Cab1147b62D4EACB4bFd';
+const HARDCODED_NETWORK = 'studionet';
 
-let config = loadConfig();
 let readClient = null;
 let writeClient = null;
 let account = null;
 let listeners = [];
-
-function loadConfig() {
-  try {
-    const raw = window.localStorage.getItem(CONFIG_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      return {
-        contract: parsed.contract || '',
-        network: CHAINS[parsed.network] ? parsed.network : 'studionet'
-      };
-    }
-  } catch (err) { /* ignore */ }
-  return { contract: '', network: 'studionet' };
-}
-
-function saveConfig() {
-  try { window.localStorage.setItem(CONFIG_KEY, JSON.stringify(config)); } catch (err) { /* ignore */ }
-}
 
 function emit(event, detail) {
   window.dispatchEvent(new CustomEvent(event, { detail: detail || {} }));
@@ -43,24 +25,12 @@ function emit(event, detail) {
 
 export function onChainChange(fn) { listeners.push(fn); return function () { listeners = listeners.filter(function (f) { return f !== fn; }); }; }
 
-export function getConfig() { return Object.assign({}, config); }
+export function getConfig() { return { contract: HARDCODED_CONTRACT, network: HARDCODED_NETWORK }; }
 export function getAccount() { return account; }
-export function getChain() { return CHAINS[config.network] || CHAINS.studionet; }
+export function getChain() { return CHAINS[HARDCODED_NETWORK] || CHAINS.studionet; }
 export function isConnected() { return !!account && !!writeClient; }
-export function hasContract() { return !!config.contract && /^0x[a-fA-F0-9]{40}$/.test(config.contract); }
-
-export function setConfig(next) {
-  const networkChanged = next.network && next.network !== config.network;
-  const contractChanged = next.contract !== undefined && next.contract !== config.contract;
-  if (next.network && CHAINS[next.network]) config.network = next.network;
-  if (next.contract !== undefined) config.contract = String(next.contract || '').trim();
-  saveConfig();
-  if (networkChanged || contractChanged) {
-    readClient = null;
-    if (networkChanged) { writeClient = null; account = null; }
-    emit('aegis:config', { networkChanged: networkChanged, contractChanged: contractChanged });
-  }
-}
+export function hasContract() { return true; }
+export function setConfig() { /* hardcoded */ }
 
 export function getReadClient() {
   if (!readClient) {
@@ -89,9 +59,9 @@ export async function connectWallet() {
     provider: window.ethereum
   });
   try {
-    await writeClient.connect(config.network);
+    await writeClient.connect(HARDCODED_NETWORK);
   } catch (err) {
-    // Some providers/chains may not support add/switch; continue if already on chain
+    // Snap/chain switch may fail on regular MetaMask; writes can still work via provider routing.
     console.warn('connect() warning:', err);
   }
   emit('aegis:wallet', { account: account, connected: true });
@@ -113,7 +83,7 @@ export async function readContract(functionName, args) {
   if (!hasContract()) throw new Error('Contract address is not configured.');
   const client = getReadClient();
   return client.readContract({
-    address: config.contract,
+    address: HARDCODED_CONTRACT,
     functionName: functionName,
     args: args || []
   });
@@ -135,7 +105,7 @@ export async function writeContract(functionName, args, options) {
   const client = getWriteClient();
   const opts = options || {};
   const write = {
-    address: config.contract,
+    address: HARDCODED_CONTRACT,
     functionName: functionName,
     args: args || [],
     value: opts.value != null ? BigInt(opts.value) : BigInt(0)

@@ -86,7 +86,7 @@ export function render() {
       '</section>' +
 
       '<section class="glass card span-5">' +
-        '<div class="card-head"><div><div class="card-title">Governance</div><div class="card-sub">Onchain policy parameters.</div></div><a class="btn btn-quiet btn-sm" href="#/settings">Settings</a></div>' +
+        '<div class="card-head"><div><div class="card-title">Governance</div><div class="card-sub">Onchain policy parameters.</div></div></div>' +
         '<div class="stack" style="gap:9px">' +
           '<div class="spread small"><span class="dim">Quorum</span><b>' + (state.policy.quorumBps / 100) + '%</b></div>' +
           '<div class="spread small"><span class="dim">Approval</span><b>' + (state.policy.approvalBps / 100) + '%</b></div>' +
