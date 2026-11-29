@@ -35,7 +35,14 @@ export function setConfig() { /* hardcoded */ }
 export function getReadClient() {
   if (!readClient) {
     const chain = getChain().chain;
-    readClient = createClient({ chain: chain });
+    readClient = createClient({
+      chain: chain,
+      provider: {
+        request: async function () {
+          throw new Error('Wallet provider not available for read-only client.');
+        }
+      }
+    });
   }
   return readClient;
 }

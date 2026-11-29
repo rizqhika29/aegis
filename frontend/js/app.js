@@ -158,7 +158,8 @@ async function doConnect() {
     toast('Wallet connected', shortAddr(addr));
     await refresh();
   } catch (err) {
-    toast('Wallet connection failed', err.message || String(err), 'error');
+    console.error('Wallet connect error:', err);
+    toast('Wallet connection failed', (err && (err.stack || err.message)) ? String(err.message || err).slice(0, 180) : String(err), 'error');
   }
 }
 
