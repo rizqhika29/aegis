@@ -128,7 +128,7 @@ deploy/deploy_dao.py            deploy from the CLI with genlayer-py
 scripts/                        localnet, integration and devnet helpers
 docs/ARCHITECTURE.md            design, storage layout, threat model
 docs/CONSTITUTION.md            sample charter and governance parameters
-frontend/                       zero-dependency demo console (no build step)
+frontend/                       zero-dependency onchain console (no build step)
 .claude/skills/                 vendored GenLayer skills (contracts, lint, tests)
 ```
 
@@ -155,8 +155,7 @@ Direct mode needs the GenVM bundle once (~310 MB, cached under
 ## Frontend
 
 The console in `frontend/` is a static, zero-dependency SPA: plain HTML, CSS and
-vanilla ES modules, with hash routing and an inline SVG chart. There is no npm
-install and no build step.
+vanilla ES modules, with hash routing. There is no npm install and no build step.
 
 ```powershell
 # from the repository root
@@ -164,15 +163,11 @@ install and no build step.
 # open http://localhost:8080
 ```
 
-Pages: landing, dashboard, proposals and proposal detail, treasury, council,
-constitution, guard console and settings. Every mutation runs against a
-`localStorage` demo store that mirrors the contract's gates (guard review →
-weighted vote → two approvers → timelock → execute, guardian freeze and
-owner-only unfreeze). The header and settings page label the demo explicitly;
-demo state is volatile and can be reset from Settings. The static demo does not
-bundle a wallet or a contract bridge; it is a product walkthrough, not a
-custody surface. See [frontend/README.md](frontend/README.md) for routes and
-demo limitations.
+Configure it in `#/settings` with your deployed DaoGuard contract address and
+network, then connect MetaMask. The frontend reads onchain state through
+`genlayer-js` and sends wallet-signed transactions for proposal creation, guard
+review, voting, finalization, execution, deposits, claims, and freeze/unfreeze.
+See [frontend/README.md](frontend/README.md) for routes and setup.
 
 ### Deploy to Vercel
 
@@ -279,5 +274,6 @@ rewrite clauses or move thresholds: those actions need guard review, a passed
 vote and the timelock. Whoever holds a majority of the voting weight can still
 pass proposals, so keep the guardian separate from the proposer and treat
 `max_auto_atto` (hard-capped at 100 GEN) as the blast radius for a single bad
-review. This repository ships the contract and tooling only; there is no
-frontend to confuse accepted with finalized transactions.
+review. The frontend connects to a deployed contract and sends wallet-signed GenLayer
+transactions. Always verify transaction finalization and execution results before
+treating a write as successful.

@@ -1,7 +1,7 @@
 /* Proposals index. */
 
 import { icon, fmtGen, timeAgo, timeLeft, statusPill, riskBand, toast, esc } from '../ui.js';
-import { getState, tally, proposalById } from '../store.js';
+import { getState, tally, refresh } from '../store.js';
 import { openProposalModal, openReviewModal } from '../forms.js';
 
 const FILTERS = [
@@ -109,7 +109,11 @@ export function mount(root) {
   });
   if (search) search.addEventListener('input', apply);
   root.querySelector('[data-new]').addEventListener('click', function () { openProposalModal(); });
-  root.querySelector('[data-refresh]').addEventListener('click', function () {
-    toast('State is live', 'The demo store refreshes on every action.');
+  root.querySelector('[data-refresh]').addEventListener('click', async function (e) {
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    await refresh();
+    btn.disabled = false;
+    toast('Synced', 'Onchain state refreshed.');
   });
 }

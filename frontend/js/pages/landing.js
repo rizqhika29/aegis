@@ -179,7 +179,7 @@ export function render() {
         '<p>Explore a live guard feed, vote on the audit escrow, escalate a grant, or file a proposal and watch the three gates do their job.</p>' +
         '<div class="row wrap"><a class="btn btn-primary" href="#/dashboard">Launch Aegis ' + icon('arrow') + '</a>' +
           '<a class="btn btn-ghost" href="#/guard">See guard reviews</a>' +
-          '<span class="small dim" style="margin-left:6px">Demo state runs locally · no wallet required</span></div>' +
+          '<span class="small dim" style="margin-left:6px">Connect your wallet · reads and writes go onchain</span></div>' +
       '</div>' +
     '</section>' +
 
@@ -192,7 +192,7 @@ export function render() {
           '<div class="footer-col"><h5>Project</h5><a href="https://docs.genlayer.com/" target="_blank" rel="noreferrer">GenLayer docs</a><a href="#guard">Architecture</a><a href="#/settings">Contract</a></div>' +
         '</div>' +
       '</div>' +
-      '<div class="footer-note"><span>AEGIS · PRIVATE TREASURY, PUBLIC RULES</span><span>GENLAYER v0.4 · STUDIONET · DEMO BUILD</span></div>' +
+      '<div class="footer-note"><span>AEGIS · PRIVATE TREASURY, PUBLIC RULES</span><span>GENLAYER v0.4 · ONCHAIN CONSOLE</span></div>' +
     '</div></footer>' +
   '</main>';
 }

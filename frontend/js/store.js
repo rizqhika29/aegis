@@ -1,56 +1,83 @@
-/* Aegis demo store. Mirrors the contract's guard -> vote -> timelock flow. */
+/* Onchain store for Aegis. Reads from GenLayer contract, writes via wallet. */
 
-import { buildSeed } from './seed.js';
+import { getConfig, hasContract, readContract, writeContract, getAccount, isConnected, normalizeError } from './chain.js';
 
-const KEY = 'aegis.demo.v1';
-let state = load();
+let state = emptyState();
+let loading = false;
+let loadError = '';
+let refreshTimer = null;
+let refreshSeq = 0;
 
-function load() {
-  try {
-    const raw = window.localStorage.getItem(KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      if (parsed && parsed.version === 1) return parsed;
-    }
-  } catch (err) { /* storage may be unavailable */ }
-  return buildSeed();
+function emptyState() {
+  return {
+    version: 2,
+    onchain: true,
+    loading: true,
+    error: '',
+    dao: {
+      name: 'Aegis',
+      tagline: 'Constitutional guardrails for the Aegis treasury',
+      owner: '',
+      contract: getConfig().contract || '',
+      network: getConfig().network || 'studionet',
+      chainId: 0,
+      charter: 'Founding Charter',
+      constitutionVersion: 0
+    },
+    policy: {
+      quorumBps: 3000,
+      approvalBps: 5100,
+      overrideBps: 6600,
+      maxAuto: 10,
+      minApprovers: 2,
+      timelock: 3600,
+      ttl: 1209600
+    },
+    treasury: { balance: 0, outstanding: 0, frozen: false },
+    members: [],
+    guardians: [],
+    clauses: [],
+    proposals: [],
+    ledger: [],
+    activity: [],
+    acting: getAccount() || '',
+    claimable: {}
+  };
 }
 
-function save() {
-  try { window.localStorage.setItem(KEY, JSON.stringify(state)); } catch (err) { /* ignore */ }
-  window.dispatchEvent(new CustomEvent('aegis:change'));
-}
+function emit() { window.dispatchEvent(new CustomEvent('aegis:change')); }
 
 export function getState() { return state; }
-
-export function resetDemo() {
-  state = buildSeed();
-  save();
-}
+export function isLoading() { return loading; }
+export function getLoadError() { return loadError; }
 
 export function actingMember() {
-  return state.members.find(function (m) { return m.address === state.acting; }) || state.members[0];
+  const acct = getAccount();
+  if (acct) {
+    const found = state.members.find(function (m) { return same(m.address, acct); });
+    if (found) return found;
+    return { address: acct, name: short(acct), handle: short(acct), weight: 0, role: 'Connected wallet', guardian: false, joinedAt: 0, active: false, hue: 0 };
+  }
+  return state.members[0] || { address: '', name: 'Not connected', handle: '', weight: 0, role: 'Observer', guardian: false, joinedAt: 0, active: false, hue: 0 };
 }
 
-export function setActing(address) {
-  state.acting = address;
-  save();
-}
+export function setActing() { /* onchain: acting is connected wallet */ }
 
-export function updateConfig(patch) {
-  Object.keys(patch || {}).forEach(function (key) {
-    if (patch[key] != null) state.dao[key] = patch[key];
-  });
-  save();
-}
+export function updateConfig() { /* handled by chain config */ }
+
+function same(a, b) { return String(a || '').toLowerCase() === String(b || '').toLowerCase(); }
+function short(addr) { if (!addr) return ''; return addr.slice(0, 6) + '...' + addr.slice(-4); }
+function attoToGen(atto) { const n = Number(atto || 0); return n / 1e18; }
+function genToAtto(gen) { const n = Number(gen || 0); return BigInt(Math.round(n * 1e18)); }
+function tsFromIso(iso) { if (!iso) return 0; const t = Date.parse(iso); return Number.isFinite(t) ? t : 0; }
+function tsFromUnix(u) { const n = Number(u || 0); return n > 0 ? n * 1000 : 0; }
 
 export function totalWeight() {
-  return state.members.filter(function (m) { return m.active; })
-    .reduce(function (sum, m) { return sum + m.weight; }, 0);
+  return state.members.filter(function (m) { return m.active; }).reduce(function (sum, m) { return sum + Number(m.weight || 0); }, 0);
 }
 
 export function memberByAddress(address) {
-  return state.members.find(function (m) { return m.address.toLowerCase() === String(address || '').toLowerCase(); });
+  return state.members.find(function (m) { return same(m.address, address); });
 }
 
 export function proposalById(id) {
@@ -58,397 +85,420 @@ export function proposalById(id) {
 }
 
 export function tally(p) {
-  let forWeight = 0;
-  let againstWeight = 0;
-  let approvers = 0;
-  const voters = [];
-  Object.keys(p.votes || {}).forEach(function (address) {
-    const member = memberByAddress(address);
-    const weight = member ? member.weight : 0;
-    voters.push({ address: address, member: member, support: p.votes[address], weight: weight });
-    if (p.votes[address]) { forWeight += weight; approvers += 1; }
-    else { againstWeight += weight; }
-  });
+  const forWeight = Number(p.forVotes || 0);
+  const againstWeight = Number(p.againstVotes || 0);
   const cast = forWeight + againstWeight;
-  const quorumMet = cast * 10000 >= totalWeight() * state.policy.quorumBps;
+  const total = totalWeight() || Number(p.totalWeight || 0);
+  const quorumMet = cast * 10000 >= total * state.policy.quorumBps;
   const supportBps = cast ? Math.round((forWeight / cast) * 10000) : 0;
   const threshold = p.status === 'escalated' ? state.policy.overrideBps : state.policy.approvalBps;
+  const voters = (p.voters || []).map(function (v) {
+    const member = memberByAddress(v.address);
+    return { address: v.address, member: member, support: !!v.support, weight: Number(v.weight || (member ? member.weight : 0)) };
+  });
   return {
     forWeight: forWeight,
     againstWeight: againstWeight,
     cast: cast,
-    approvers: approvers,
+    approvers: Number(p.approvers || 0),
     voters: voters,
     quorumMet: quorumMet,
     supportBps: supportBps,
     threshold: threshold,
     supportPct: cast ? Math.round((forWeight / cast) * 100) : 0,
-    quorumPct: Math.min(100, Math.round((cast / Math.max(1, totalWeight())) * 100))
+    quorumPct: total ? Math.min(100, Math.round((cast / Math.max(1, total)) * 100)) : 0
   };
 }
 
-export function vote(proposalId, support) {
-  const p = proposalById(proposalId);
-  const member = actingMember();
-  if (!p) return { ok: false, message: 'Proposal not found.' };
-  if (p.status !== 'allowed' && p.status !== 'escalated') {
-    return { ok: false, message: 'Voting opens only after the guard review passes.' };
-  }
-  if (!member) return { ok: false, message: 'Select a member identity first.' };
-  if (!member.active) return { ok: false, message: 'This member has been removed from the council.' };
-  if (Date.now() > p.ttlEnds) return { ok: false, message: 'The voting window has expired.' };
-  const previous = p.votes[member.address];
-  p.votes[member.address] = !!support;
-  if (previous === undefined) {
-    p.timeline.push({ label: (support ? 'Yes' : 'No') + ' vote from ' + member.name, ts: Date.now(), state: 'done' });
-  }
-  p.activity = true;
-  state.activity.unshift({
-    kind: 'vote',
-    text: '<b>' + member.name + '</b> voted ' + (support ? 'yes' : 'no') + ' on <b>' + p.id + '</b>',
-    ts: Date.now()
-  });
-  save();
-  return { ok: true, message: 'Vote recorded for ' + member.name + '.' };
+function statusFromContract(s) {
+  const v = String(s || '').toLowerCase();
+  const allowed = ['pending', 'allowed', 'vetoed', 'escalated', 'approved', 'rejected', 'executed', 'cancelled', 'expired'];
+  return allowed.indexOf(v) !== -1 ? v : 'pending';
 }
 
-export function finalize(proposalId) {
-  const p = proposalById(proposalId);
-  if (!p) return { ok: false, message: 'Proposal not found.' };
-  if (p.status !== 'allowed' && p.status !== 'escalated') {
-    return { ok: false, message: 'Only a reviewed proposal can be finalized.' };
-  }
-  const t = tally(p);
-  if (!t.quorumMet) {
-    p.status = 'rejected';
-    p.finalizedAt = Date.now();
-    p.timeline.push({ label: 'Rejected: quorum not met (' + t.quorumPct + '% of ' + state.policy.quorumBps / 100 + '%)', ts: Date.now(), state: 'bad' });
-    state.activity.unshift({ kind: 'reject', text: '<b>' + p.id + '</b> was rejected: quorum not met', ts: Date.now() });
-    save();
-    return { ok: true, message: 'Proposal rejected: quorum not met.' };
-  }
-  if (t.supportBps < t.threshold) {
-    p.status = 'rejected';
-    p.finalizedAt = Date.now();
-    p.timeline.push({ label: 'Rejected: ' + t.supportPct + '% support, below the ' + Math.round(t.threshold / 100) + '% threshold', ts: Date.now(), state: 'bad' });
-    state.activity.unshift({ kind: 'reject', text: '<b>' + p.id + '</b> was rejected on support', ts: Date.now() });
-    save();
-    return { ok: true, message: 'Proposal rejected on support.' };
-  }
-  if (t.approvers < state.policy.minApprovers) {
-    return { ok: false, message: 'Approval needs at least ' + state.policy.minApprovers + ' distinct approvers; currently ' + t.approvers + '.' };
-  }
-  p.status = 'approved';
-  p.finalizedAt = Date.now();
-  p.timelockEnds = Date.now() + state.policy.timelock * 1000;
-  p.timeline.push({ label: 'Vote finalized: ' + t.supportPct + '% support, quorum met', ts: Date.now(), state: 'done' });
-  p.timeline.push({ label: 'Timelock started (60 minutes)', ts: Date.now(), state: 'warn' });
-  state.activity.unshift({ kind: 'approve', text: '<b>' + p.id + '</b> passed with ' + t.supportPct + '% support', ts: Date.now() });
-  save();
-  return { ok: true, message: 'Proposal approved. Timelock is now running.' };
-}
-
-export function execute(proposalId) {
-  const p = proposalById(proposalId);
-  if (!p) return { ok: false, message: 'Proposal not found.' };
-  if (p.status !== 'approved') return { ok: false, message: 'Only an approved proposal can execute.' };
-  if (state.treasury.frozen) return { ok: false, message: 'The vault is frozen by a guardian.' };
-  if (Date.now() < (p.timelockEnds || 0)) return { ok: false, message: 'The timelock has not elapsed yet.' };
-  const t = tally(p);
-  if (t.approvers < state.policy.minApprovers) {
-    return { ok: false, message: 'Needs at least ' + state.policy.minApprovers + ' distinct approvers.' };
-  }
-  if (p.amount > 0 && state.treasury.balance < p.amount) {
-    return { ok: false, message: 'The treasury balance is too low for this payout.' };
-  }
-
-  const actions = p.actions || [];
-  for (let i = 0; i < actions.length; i++) {
-    const action = actions[i];
-    if (action.kind === 'add_member') {
-      if (memberByAddress(action.address)) return { ok: false, message: 'That address is already a member.' };
-    }
-  }
-
-  actions.forEach(function (action) {
-    if (action.kind === 'transfer') {
-      state.treasury.balance = Math.round((state.treasury.balance - action.amount) * 100) / 100;
-      const member = memberByAddress(action.to);
-      if (member) {
-        state.claimable[action.to] = Math.round(((state.claimable[action.to] || 0) + action.amount) * 100) / 100;
-      } else {
-        state.treasury.outstanding = Math.round((state.treasury.outstanding + action.amount) * 100) / 100;
-      }
-      state.ledger.unshift({
-        id: 'L-' + (124 + state.ledger.length),
-        type: 'claim',
-        label: p.id + ' ' + p.title,
-        amount: -action.amount,
-        ts: Date.now(),
-        address: action.to,
-        counterparty: p.recipientName
-      });
-    }
-    if (action.kind === 'add_member') {
-      const weight = Number(action.weight) || 1;
-      state.members.push({
-        address: action.address,
-        name: action.name || 'New member',
-        handle: '@' + String(action.name || 'member').toLowerCase().replace(/[^a-z0-9]+/g, ''),
-        weight: weight,
-        role: weight >= 3 ? 'Guardian' : 'Member',
-        guardian: weight >= 3,
-        joinedAt: Date.now(),
-        active: true,
-        hue: state.members.length % 4
-      });
-    }
-    if (action.kind === 'add_clause') {
-      state.clauses.push({
-        id: action.clause_id || ('C' + (state.clauses.length + 1)),
-        title: action.title || 'New clause',
-        text: action.text || '',
-        severity: action.severity || 'medium',
-        active: true,
-        addedAt: Date.now(),
-        updatedAt: Date.now()
-      });
-      state.dao.constitutionVersion += 1;
-    }
-    if (action.kind === 'set_clause_active') {
-      const clause = state.clauses.find(function (c) { return c.id === action.clause_id; });
-      if (clause) { clause.active = !!action.active; clause.updatedAt = Date.now(); }
-    }
-    if (action.kind === 'set_governance' && action.max_auto != null) {
-      state.policy.maxAuto = action.max_auto;
-      state.dao.constitutionVersion += 1;
-    }
-  });
-
-  p.status = 'executed';
-  p.executedAt = Date.now();
-  p.timeline.push({ label: 'Executed by treasury', ts: Date.now(), state: 'done' });
-  state.activity.unshift({
-    kind: 'execute',
-    text: '<b>' + p.id + '</b> executed' + (p.amount ? ' a ' + p.amount + ' GEN payout' : ' a governance action'),
-    ts: Date.now()
-  });
-  save();
-  return { ok: true, message: 'Proposal executed.' };
-}
-
-export function reviewProposal(proposalId, verdict) {
-  const p = proposalById(proposalId);
-  const member = actingMember();
-  if (!p) return { ok: false, message: 'Proposal not found.' };
-  if (p.status !== 'pending') return { ok: false, message: 'This proposal has already been reviewed.' };
-  if (!member || (!member.guardian && member.address !== p.proposer)) {
-    return { ok: false, message: 'Only a guardian or the proposer can request a review.' };
-  }
-  const risk = verdict === 'veto' ? 84 : verdict === 'escalate' ? 58 : (p.amount > state.policy.maxAuto ? 34 : 12);
-  const clauseSet = verdict === 'veto' ? ['C1', 'C3'] : verdict === 'escalate' ? ['C2', 'C3'] : ['C2'];
-  const reason = verdict === 'veto'
-    ? 'The guard found a treasury-safety violation: the proposal moves value without a documented recipient or compensating control. The action set is rejected before voting opens.'
-    : verdict === 'escalate'
-      ? 'Evidence could not be fully verified and the counterparty disclosure is incomplete. The proposal is escalated to a 66% override instead of being vetoed outright.'
-      : 'All cited evidence resolves, the recipient is disclosed, and the amount sits within the reviewed ceiling. The proposal advances to a token-weighted vote.';
-  p.review = {
-    id: 'R-' + (2042 + state.proposals.length),
-    tier: 'primary',
-    verdict: verdict,
-    risk: risk,
-    clauses: clauseSet,
-    reason: reason,
-    manifest: p.evidence || [],
-    flags: verdict === 'veto' ? ['policy violation', 'manual review'] : verdict === 'escalate' ? ['partial evidence', 'disclosure gap'] : ['evidence verified', 'recipient screened'],
-    digest: '0x' + Math.random().toString(16).slice(2, 10) + Math.random().toString(16).slice(2, 10),
-    reviewedAt: Date.now(),
-    agreement: '5/5 validators',
-    reviewer: 'aegis-guard-v0.4'
+function mapReview(r) {
+  if (!r) return null;
+  return {
+    id: r.id || '',
+    tier: r.tier || 'primary',
+    verdict: String(r.verdict || '').toLowerCase(),
+    risk: Number(r.risk_score || 0),
+    clauses: Array.isArray(r.violated_clauses) ? r.violated_clauses : [],
+    reason: r.reasoning || '',
+    manifest: (Array.isArray(r.evidence_manifest) ? r.evidence_manifest : []).map(function (m) {
+      return {
+        label: String(m.url || '').replace(/^https?:\/\//, ''),
+        url: m.url || '',
+        status: Number(m.status || 0),
+        sha: m.sha256 ? ('0x' + String(m.sha256).slice(0, 16)) : ''
+      };
+    }),
+    flags: Array.isArray(r.flags) ? r.flags : [],
+    digest: r.evidence_digest ? ('0x' + String(r.evidence_digest).slice(0, 16)) : '',
+    reviewedAt: tsFromIso(r.created_at),
+    agreement: 'on-chain',
+    reviewer: r.reviewer || ''
   };
-  p.reviewedAt = Date.now();
-  p.status = verdict === 'allow' ? 'allowed' : verdict === 'veto' ? 'vetoed' : 'escalated';
-  p.timeline.push({
-    label: 'Guard ' + (verdict === 'allow' ? 'allowed' : verdict === 'veto' ? 'vetoed' : 'escalated') + ' the proposal',
-    ts: Date.now(),
-    state: verdict === 'veto' ? 'bad' : verdict === 'escalate' ? 'warn' : 'done'
-  });
-  state.activity.unshift({
-    kind: verdict === 'veto' ? 'veto' : verdict === 'escalate' ? 'escalate' : 'allow',
-    text: 'Guard ' + (verdict === 'veto' ? 'vetoed' : verdict === 'escalate' ? 'escalated' : 'allowed') + ' <b>' + p.id + '</b> at risk ' + risk,
-    ts: Date.now()
-  });
-  save();
-  return { ok: true, message: 'Review recorded: ' + verdict.toUpperCase() + '.' };
 }
 
-export function createProposal(input) {
+function mapProposal(p, reviews, tallyData) {
+  const createdAt = tsFromIso(p.created_at) || tsFromUnix(p.created_unix);
+  const finalizedAt = tsFromIso(p.finalized_at) || tsFromUnix(p.finalized_unix);
+  const executedAt = tsFromIso(p.executed_at);
+  const timelockEnds = tsFromUnix(p.executable_after);
+  const ttlEnds = tsFromUnix(p.expires_at);
+  const review = reviews && reviews.length ? mapReview(reviews[reviews.length - 1]) : null;
+  const status = statusFromContract(p.status);
+  const actions = Array.isArray(p.actions) ? p.actions : [];
+  const amount = attoToGen(p.amount_atto);
+  const timeline = [{ label: 'Proposal created', ts: createdAt, state: 'done' }];
+  if (review) timeline.push({ label: 'Guard ' + review.verdict, ts: review.reviewedAt, state: review.verdict === 'veto' ? 'bad' : review.verdict === 'escalate' ? 'warn' : 'done' });
+  if (finalizedAt) timeline.push({ label: status === 'approved' ? 'Vote finalized' : 'Vote closed', ts: finalizedAt, state: status === 'approved' ? 'done' : 'bad' });
+  if (status === 'approved' && timelockEnds) timeline.push({ label: 'Timelock ends', ts: timelockEnds, state: Date.now() >= timelockEnds ? 'done' : 'warn' });
+  if (executedAt) timeline.push({ label: 'Executed', ts: executedAt, state: 'done' });
+  if (status === 'cancelled') timeline.push({ label: 'Cancelled', ts: finalizedAt || Date.now(), state: 'bad' });
+  if (status === 'expired') timeline.push({ label: 'Expired', ts: ttlEnds, state: 'bad' });
+  const recipient = p.recipient || '';
+  const recipientMember = memberByAddress(recipient);
+  return {
+    id: p.id,
+    title: p.title || '',
+    summary: p.summary || '',
+    category: p.category || 'other',
+    status: status,
+    amount: amount,
+    recipient: recipient,
+    recipientName: recipientMember ? recipientMember.name : (recipient ? short(recipient) : 'Governance action'),
+    proposer: p.proposer || '',
+    createdAt: createdAt,
+    reviewedAt: review ? review.reviewedAt : null,
+    finalizedAt: finalizedAt,
+    timelockEnds: timelockEnds,
+    ttlEnds: ttlEnds,
+    executedAt: executedAt,
+    actions: actions.map(function (a) {
+      const out = Object.assign({}, a);
+      if (out.amount_atto != null) out.amount = attoToGen(out.amount_atto);
+      if (out.to) out.to = out.to;
+      if (out.address) out.address = out.address;
+      return out;
+    }),
+    votes: {},
+    voters: [],
+    forVotes: Number(p.for_votes || 0),
+    againstVotes: Number(p.against_votes || 0),
+    approvers: Number(p.approvers || 0),
+    totalWeight: tallyData ? Number(tallyData.total_weight || 0) : 0,
+    evidence: (Array.isArray(p.evidence) ? p.evidence : []).map(function (url) {
+      return { label: String(url).replace(/^https?:\/\//, ''), url: url, status: 0, sha: '' };
+    }),
+    review: review,
+    timeline: timeline
+  };
+}
+
+async function fetchMember(address) {
+  try {
+    const m = await readContract('get_member', [address]);
+    const guardian = !!m.guardian;
+    const active = !!m.active;
+    return {
+      address: m.address || address,
+      name: short(m.address || address),
+      handle: short(m.address || address),
+      weight: Number(m.weight || 0),
+      role: guardian ? 'Guardian' : 'Member',
+      guardian: guardian,
+      joinedAt: tsFromIso(m.joined_at),
+      active: active,
+      hue: hashHue(m.address || address)
+    };
+  } catch (err) {
+    return null;
+  }
+}
+
+function hashHue(addr) {
+  let h = 0;
+  const s = String(addr || '');
+  for (let i = 0; i < s.length; i++) h = ((h << 5) - h) + s.charCodeAt(i);
+  return Math.abs(h) % 4;
+}
+
+export async function refresh() {
+  const seq = ++refreshSeq;
+  if (!hasContract()) {
+    state = emptyState();
+    state.loading = false;
+    state.error = 'Set a contract address in Settings to load onchain data.';
+    emit();
+    return state;
+  }
+  loading = true;
+  state.loading = true;
+  state.error = '';
+  emit();
+  try {
+    const cfg = getConfig();
+    const [stats, constitution, treasury, guardians] = await Promise.all([
+      readContract('get_stats', []),
+      readContract('get_constitution', []),
+      readContract('get_treasury', []),
+      readContract('get_guardians', [])
+    ]);
+
+    const propCount = Number(stats.proposal_count || 0);
+    let ids = [];
+    for (let off = 0; off < propCount; off += 100) {
+      const chunk = await readContract('get_proposal_ids', [off, Math.min(100, propCount - off)]);
+      ids = ids.concat(Array.isArray(chunk) ? chunk : []);
+    }
+    const proposalDetails = await Promise.all(ids.map(async function (id) {
+      const [p, reviews, tallyData] = await Promise.all([
+        readContract('get_proposal', [id]),
+        readContract('get_proposal_reviews', [id]).catch(function () { return []; }),
+        readContract('get_tally', [id]).catch(function () { return null; })
+      ]);
+      return { p: p, reviews: Array.isArray(reviews) ? reviews : [], tallyData: tallyData };
+    }));
+
+    if (seq !== refreshSeq) return state;
+
+    // Collect member addresses from known sources
+    const addrSet = {};
+    const addAddr = function (a) { if (a && /^0x[a-fA-F0-9]{40}$/.test(a) && !/^0x0{40}$/i.test(a)) addrSet[a.toLowerCase()] = a; };
+    addAddr(stats.owner);
+    (Array.isArray(guardians) ? guardians : []).forEach(addAddr);
+    proposalDetails.forEach(function (d) { addAddr(d.p.proposer); addAddr(d.p.recipient); (d.reviews || []).forEach(function (r) { addAddr(r.reviewer); }); });
+
+    const members = (await Promise.all(Object.keys(addrSet).map(function (k) { return fetchMember(addrSet[k]); }))).filter(Boolean);
+    // Mark guardians even if get_member missing
+    (Array.isArray(guardians) ? guardians : []).forEach(function (g) {
+      const m = members.find(function (x) { return same(x.address, g); });
+      if (m) { m.guardian = true; if (m.role === 'Member') m.role = 'Guardian'; }
+      else members.push({ address: g, name: short(g), handle: short(g), weight: 0, role: 'Guardian', guardian: true, joinedAt: 0, active: false, hue: hashHue(g) });
+    });
+    if (stats.owner) {
+      const owner = members.find(function (m) { return same(m.address, stats.owner); });
+      if (owner) owner.role = 'Owner';
+    }
+
+    const proposals = proposalDetails.map(function (d) { return mapProposal(d.p, d.reviews, d.tallyData); }).sort(function (a, b) { return b.createdAt - a.createdAt; });
+
+    // claimable for connected wallet
+    const claimable = {};
+    const acct = getAccount();
+    if (acct) {
+      try { claimable[acct] = attoToGen(await readContract('get_claim', [acct])); } catch (e) { claimable[acct] = 0; }
+    }
+
+    state = {
+      version: 2,
+      onchain: true,
+      loading: false,
+      error: '',
+      dao: {
+        name: stats.dao || 'Aegis',
+        tagline: 'Constitutional guardrails for the Aegis treasury',
+        owner: stats.owner || '',
+        contract: cfg.contract,
+        network: cfg.network,
+        chainId: 0,
+        charter: stats.constitution_title || 'Founding Charter',
+        constitutionVersion: Number(stats.constitution_version || 0)
+      },
+      policy: {
+        quorumBps: Number(stats.quorum_bps || 3000),
+        approvalBps: Number(stats.approval_bps || 5100),
+        overrideBps: Number(stats.override_bps || 6600),
+        maxAuto: attoToGen(stats.max_auto_atto || 0),
+        minApprovers: Number(stats.min_approvers || 2),
+        timelock: Number(stats.timelock_seconds || 3600),
+        ttl: Number(stats.proposal_ttl_seconds || 1209600)
+      },
+      treasury: {
+        balance: attoToGen(treasury.treasury_atto || stats.treasury_atto || 0),
+        outstanding: 0,
+        frozen: !!(treasury.frozen != null ? treasury.frozen : stats.frozen),
+        freezeReason: treasury.freeze_reason || stats.freeze_reason || ''
+      },
+      members: members,
+      guardians: Array.isArray(guardians) ? guardians : [],
+      clauses: (Array.isArray(constitution.clauses) ? constitution.clauses : []).map(function (c) {
+        return { id: c.id, title: c.title, text: c.text, severity: c.severity, active: !!c.active, addedAt: 0, updatedAt: 0 };
+      }),
+      proposals: proposals,
+      ledger: [],
+      activity: buildActivity(proposals),
+      acting: acct || '',
+      claimable: claimable
+    };
+    loadError = '';
+  } catch (err) {
+    if (seq !== refreshSeq) return state;
+    loadError = normalizeError(err);
+    state.loading = false;
+    state.error = loadError;
+  } finally {
+    if (seq === refreshSeq) { loading = false; state.loading = false; emit(); }
+  }
+  return state;
+}
+
+function buildActivity(proposals) {
+  const items = [];
+  proposals.forEach(function (p) {
+    items.push({ kind: 'create', text: '<b>' + esc(p.id) + '</b> filed: ' + esc(p.title), ts: p.createdAt });
+    if (p.review) {
+      const v = p.review.verdict;
+      items.push({ kind: v === 'veto' ? 'veto' : v === 'escalate' ? 'escalate' : 'allow', text: 'Guard ' + v + ' on <b>' + esc(p.id) + '</b> (risk ' + p.review.risk + ')', ts: p.review.reviewedAt });
+    }
+    if (p.finalizedAt) items.push({ kind: p.status === 'approved' ? 'approve' : 'reject', text: '<b>' + esc(p.id) + '</b> ' + (p.status === 'approved' ? 'approved' : 'closed by vote'), ts: p.finalizedAt });
+    if (p.executedAt) items.push({ kind: 'execute', text: '<b>' + esc(p.id) + '</b> executed', ts: p.executedAt });
+  });
+  return items.filter(function (i) { return i.ts; }).sort(function (a, b) { return b.ts - a.ts; }).slice(0, 20);
+}
+
+function esc(v) { return String(v == null ? '' : v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); }
+
+export function startAutoRefresh(ms) {
+  stopAutoRefresh();
+  refreshTimer = setInterval(function () { refresh().catch(function () {}); }, ms || 30000);
+}
+
+export function stopAutoRefresh() {
+  if (refreshTimer) { clearInterval(refreshTimer); refreshTimer = null; }
+}
+
+// ----- onchain actions -----
+
+async function doTx(fnName, args, opts) {
+  const res = await writeContract(fnName, args, opts);
+  await refresh();
+  return res;
+}
+
+export async function createProposal(input) {
+  const kind = input.kind || 'transfer';
   const title = String(input.title || '').trim();
   const summary = String(input.summary || '').trim();
   if (title.length < 8) return { ok: false, message: 'Give the proposal a title of at least 8 characters.' };
   if (summary.length < 80) return { ok: false, message: 'Describe the proposal in at least 80 characters.' };
-  const kind = input.kind || 'transfer';
-  const amount = Number(input.amount || 0);
+
+  let recipient = '0x0000000000000000000000000000000000000000';
+  let amountAtto = 0n;
+  const actions = [];
+
   if (kind === 'transfer') {
-    if (!input.recipient || !/^0x[a-fA-F0-9]{40}$/.test(input.recipient) || /^0x0{40}$/i.test(input.recipient)) {
-      return { ok: false, message: 'Enter a 40-character, non-zero 0x recipient address.' };
-    }
+    recipient = String(input.recipient || '').trim();
+    if (!/^0x[a-fA-F0-9]{40}$/.test(recipient) || /^0x0{40}$/i.test(recipient)) return { ok: false, message: 'Enter a valid non-zero recipient address.' };
+    const amount = Number(input.amount || 0);
     if (!(amount > 0)) return { ok: false, message: 'Enter an amount greater than zero.' };
-    if (amount > state.treasury.balance) return { ok: false, message: 'Amount exceeds the treasury balance.' };
-  }
-  if (kind === 'add_member') {
-    if (!input.memberAddress || !/^0x[a-fA-F0-9]{40}$/.test(input.memberAddress) || /^0x0{40}$/i.test(input.memberAddress)) {
-      return { ok: false, message: 'Enter a 40-character, non-zero member address.' };
-    }
-    if (memberByAddress(input.memberAddress)) return { ok: false, message: 'That address is already a member.' };
+    amountAtto = genToAtto(amount);
+    actions.push({ kind: 'transfer', to: recipient, amount_atto: amountAtto.toString() });
+  } else if (kind === 'add_member') {
+    const addr = String(input.memberAddress || '').trim();
+    if (!/^0x[a-fA-F0-9]{40}$/.test(addr) || /^0x0{40}$/i.test(addr)) return { ok: false, message: 'Enter a valid non-zero member address.' };
     const weight = Number(input.weight || 1);
     if (!(weight >= 1 && weight <= 1000)) return { ok: false, message: 'Weight must be between 1 and 1000.' };
-  }
-  if (kind === 'add_clause') {
-    if (!String(input.clauseText || '').trim()) return { ok: false, message: 'Clause text is required.' };
-  }
-  const next = state.proposals.reduce(function (max, p) {
-    const n = Number(String(p.id).replace(/[^0-9]/g, ''));
-    return n > max ? n : max;
-  }, 1000) + 1;
-  const evidence = input.evidenceUrl ? [{
-    label: input.evidenceUrl.replace(/^https?:\/\//, ''),
-    url: input.evidenceUrl,
-    status: 200,
-    sha: '0x' + Math.random().toString(16).slice(2, 10) + Math.random().toString(16).slice(2, 10)
-  }] : [];
-  const actions = [];
-  let actionSummary = 'Governance action';
-  if (kind === 'transfer') {
-    actions.push({ kind: 'transfer', to: input.recipient, amount: amount, note: input.note || 'Treasury transfer' });
-    actionSummary = amount + ' GEN to ' + (input.recipientName || input.recipient);
-  } else if (kind === 'add_member') {
-    actions.push({ kind: 'add_member', address: input.memberAddress, name: input.memberName, weight: Number(input.weight || 1), note: 'Council membership' });
-    actionSummary = 'Add ' + (input.memberName || input.memberAddress) + ' at weight ' + Number(input.weight || 1);
+    actions.push({ kind: 'add_member', address: addr, weight: Math.round(weight) });
   } else if (kind === 'add_clause') {
-    actions.push({ kind: 'add_clause', title: input.clauseTitle, text: input.clauseText, severity: input.severity || 'medium', note: 'Constitution amendment' });
-    actionSummary = 'Amend the constitution';
+    const clauseTitle = String(input.clauseTitle || '').trim();
+    const clauseText = String(input.clauseText || '').trim();
+    const severity = String(input.severity || 'medium').toLowerCase();
+    if (clauseTitle.length < 4 || clauseText.length < 20) return { ok: false, message: 'Clause title/text is too short.' };
+    const clauseId = String(input.clauseId || ('C' + (state.clauses.length + 1))).trim().toUpperCase();
+    actions.push({ kind: 'add_clause', clause_id: clauseId, title: clauseTitle, text: clauseText, severity: severity });
+  } else {
+    return { ok: false, message: 'Unsupported proposal type for onchain submission.' };
   }
-  const p = {
-    id: 'P-' + next,
-    title: title,
-    summary: summary,
-    category: input.category || (kind === 'transfer' ? 'Treasury' : kind === 'add_member' ? 'Membership' : 'Constitution'),
-    status: 'pending',
-    amount: kind === 'transfer' ? amount : 0,
-    recipient: input.recipient || input.memberAddress || null,
-    recipientName: input.recipientName || input.memberName || 'Governance action',
-    proposer: state.acting,
-    createdAt: Date.now(),
-    reviewedAt: null,
-    finalizedAt: null,
-    timelockEnds: null,
-    ttlEnds: Date.now() + state.policy.ttl * 1000,
-    executedAt: null,
-    actions: actions,
-    votes: {},
-    evidence: evidence,
-    review: null,
-    timeline: [{ label: 'Proposal created at ' + actionSummary, ts: Date.now(), state: 'done' }]
-  };
-  state.proposals.unshift(p);
-  state.activity.unshift({ kind: 'create', text: '<b>' + p.id + '</b> was filed: ' + title, ts: Date.now() });
-  save();
-  return { ok: true, message: p.id + ' filed. It now enters guard review.', proposal: p };
+
+  const evidence = [];
+  const url = String(input.evidenceUrl || '').trim();
+  if (url) evidence.push(url);
+
+  try {
+    const res = await doTx('create_proposal', [title, summary, JSON.stringify(actions), JSON.stringify(evidence), kind === 'transfer' ? 'treasury' : kind === 'add_member' ? 'membership' : 'policy', recipient, amountAtto.toString()]);
+    return { ok: true, message: 'Proposal submitted onchain.', tx: res.hash };
+  } catch (err) {
+    return { ok: false, message: normalizeError(err) };
+  }
 }
 
-export function deposit(amount, source) {
+export async function reviewProposal(proposalId) {
+  try {
+    const res = await doTx('review_proposal', [proposalId]);
+    return { ok: true, message: 'Guard review submitted onchain.', tx: res.hash };
+  } catch (err) { return { ok: false, message: normalizeError(err) }; }
+}
+
+export async function vote(proposalId, support) {
+  try {
+    const res = await doTx('vote', [proposalId, !!support]);
+    return { ok: true, message: 'Vote submitted onchain.', tx: res.hash };
+  } catch (err) { return { ok: false, message: normalizeError(err) }; }
+}
+
+export async function finalize(proposalId) {
+  try {
+    const res = await doTx('finalize', [proposalId]);
+    return { ok: true, message: 'Finalize submitted onchain.', tx: res.hash };
+  } catch (err) { return { ok: false, message: normalizeError(err) }; }
+}
+
+export async function execute(proposalId) {
+  try {
+    const res = await doTx('execute', [proposalId]);
+    return { ok: true, message: 'Execution submitted onchain.', tx: res.hash };
+  } catch (err) { return { ok: false, message: normalizeError(err) }; }
+}
+
+export async function cancelProposal(proposalId) {
+  try {
+    const res = await doTx('cancel_proposal', [proposalId]);
+    return { ok: true, message: 'Cancellation submitted onchain.', tx: res.hash };
+  } catch (err) { return { ok: false, message: normalizeError(err) }; }
+}
+
+export async function deposit(amount, _source) {
   const value = Number(amount);
   if (!(value > 0)) return { ok: false, message: 'Enter an amount above zero.' };
-  state.treasury.balance = Math.round((state.treasury.balance + value) * 100) / 100;
-  state.ledger.unshift({
-    id: 'L-' + (124 + state.ledger.length),
-    type: 'deposit',
-    label: source || 'Treasury deposit',
-    amount: value,
-    ts: Date.now(),
-    address: state.acting,
-    counterparty: source || 'Council member'
-  });
-  state.activity.unshift({ kind: 'deposit', text: '<b>' + value + ' GEN</b> was deposited into the vault', ts: Date.now() });
-  save();
-  return { ok: true, message: value + ' GEN deposited.' };
+  try {
+    const res = await doTx('deposit', [], { value: genToAtto(value).toString() });
+    return { ok: true, message: value + ' GEN deposit submitted.', tx: res.hash };
+  } catch (err) { return { ok: false, message: normalizeError(err) }; }
 }
 
-export function claim() {
-  const member = actingMember();
-  const amount = state.claimable[member.address] || 0;
-  if (state.treasury.frozen) return { ok: false, message: 'The treasury is frozen. Claims wait for the owner to unfreeze it.' };
-  if (!(amount > 0)) return { ok: false, message: 'No claimable balance for this member.' };
-  if (state.treasury.balance < amount) return { ok: false, message: 'The vault cannot cover this claim.' };
-  state.treasury.balance = Math.round((state.treasury.balance - amount) * 100) / 100;
-  state.claimable[member.address] = 0;
-  state.ledger.unshift({
-    id: 'L-' + (124 + state.ledger.length),
-    type: 'claim',
-    label: 'Claim by ' + member.name,
-    amount: -amount,
-    ts: Date.now(),
-    address: member.address,
-    counterparty: member.name
-  });
-  state.activity.unshift({ kind: 'claim', text: '<b>' + member.name + '</b> claimed ' + amount + ' GEN', ts: Date.now() });
-  save();
-  return { ok: true, message: amount + ' GEN claimed.' };
+export async function claim() {
+  try {
+    const res = await doTx('claim', []);
+    return { ok: true, message: 'Claim submitted onchain.', tx: res.hash };
+  } catch (err) { return { ok: false, message: normalizeError(err) }; }
 }
 
-export function cancelProposal(proposalId) {
-  const p = proposalById(proposalId);
-  const member = actingMember();
-  if (!p) return { ok: false, message: 'Proposal not found.' };
-  if (['pending', 'allowed', 'escalated', 'approved'].indexOf(p.status) === -1) {
-    return { ok: false, message: 'This proposal can no longer be cancelled.' };
-  }
-  if (member.address !== p.proposer) {
-    return { ok: false, message: 'Only the proposer can cancel this proposal.' };
-  }
-  p.status = 'cancelled';
-  p.timeline.push({ label: 'Cancelled by ' + member.name, ts: Date.now(), state: 'bad' });
-  state.activity.unshift({ kind: 'cancel', text: '<b>' + p.id + '</b> was cancelled', ts: Date.now() });
-  save();
-  return { ok: true, message: 'Proposal cancelled.' };
-}
-
-export function toggleFreeze() {
-  const member = actingMember();
-  if (state.treasury.frozen) {
-    if (member.address !== state.dao.owner) return { ok: false, message: 'Only the owner can unfreeze the vault.' };
-  } else if (!member.guardian) {
-    return { ok: false, message: 'Only a guardian can freeze the vault.' };
-  }
-  state.treasury.frozen = !state.treasury.frozen;
-  state.activity.unshift({
-    kind: state.treasury.frozen ? 'freeze' : 'unfreeze',
-    text: '<b>' + member.name + '</b> ' + (state.treasury.frozen ? 'froze' : 'unfroze') + ' the treasury',
-    ts: Date.now()
-  });
-  save();
-  return { ok: true, message: state.treasury.frozen ? 'Vault frozen.' : 'Vault unfrozen.' };
-}
-
-export function skipTimelock(proposalId) {
-  const p = proposalById(proposalId);
-  if (!p || p.status !== 'approved') return { ok: false, message: 'Only an approved proposal has a timelock to skip.' };
-  p.timelockEnds = Date.now() - 1000;
-  p.timeline.push({ label: 'Timelock fast-forwarded (demo)', ts: Date.now(), state: 'warn' });
-  state.activity.unshift({ kind: 'execute', text: '<b>' + p.id + '</b> timelock was fast-forwarded in the demo', ts: Date.now() });
-  save();
-  return { ok: true, message: 'Timelock cleared. The execution button is armed.' };
+export async function toggleFreeze(reason) {
+  const frozen = state.treasury.frozen;
+  try {
+    if (frozen) {
+      const res = await doTx('unfreeze', []);
+      return { ok: true, message: 'Unfreeze submitted onchain.', tx: res.hash };
+    }
+    const why = String(reason || 'Emergency freeze requested from Aegis console.').trim();
+    if (why.length < 10) return { ok: false, message: 'Freeze reason must be at least 10 characters.' };
+    const res = await doTx('freeze', [why]);
+    return { ok: true, message: 'Freeze submitted onchain.', tx: res.hash };
+  } catch (err) { return { ok: false, message: normalizeError(err) }; }
 }
 
 export function executeChecks(p) {
   const t = tally(p);
+  const now = Date.now();
   return [
-    { label: 'Guard review complete', pass: p.review != null, value: p.review ? p.review.verdict.toUpperCase() : 'pending' },
+    { label: 'Guard review complete', pass: !!p.review, value: p.review ? p.review.verdict.toUpperCase() : 'pending' },
     { label: 'Vote approved', pass: p.status === 'approved' || p.status === 'executed', value: p.finalizedAt ? 'passed' : 'pending' },
     { label: p.status === 'escalated' ? 'Override threshold met' : 'Approval threshold met', pass: t.supportBps >= t.threshold && t.cast > 0, value: t.supportPct + '%' },
-    { label: 'Timelock elapsed', pass: p.timelockEnds != null && Date.now() >= p.timelockEnds, value: p.timelockEnds ? (Date.now() >= p.timelockEnds ? 'ready' : 'running') : 'not started' },
+    { label: 'Timelock elapsed', pass: p.timelockEnds != null && now >= p.timelockEnds, value: p.timelockEnds ? (now >= p.timelockEnds ? 'ready' : 'running') : 'not started' },
     { label: 'Approver floor (' + state.policy.minApprovers + ')', pass: t.approvers >= state.policy.minApprovers, value: t.approvers + '/' + state.policy.minApprovers },
-    { label: 'Vault solvency', pass: state.treasury.balance >= p.amount, value: p.amount ? state.treasury.balance.toFixed(1) + ' ≥ ' + p.amount.toFixed(1) : 'n/a' }
+    { label: 'Vault solvency', pass: state.treasury.balance >= p.amount, value: p.amount ? state.treasury.balance.toFixed(2) + ' >= ' + p.amount.toFixed(2) : 'n/a' }
   ];
 }

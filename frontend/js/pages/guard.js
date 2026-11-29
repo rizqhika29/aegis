@@ -55,7 +55,7 @@ export function render() {
       '<article class="stat glass span-3"><div class="stat-label">' + icon('radar') + 'Reviews stored</div><div class="stat-value">' + reviews.length + '<small>RULINGS</small></div><div class="stat-delta">' + allow + ' allow · ' + (veto + escalate) + ' stopped</div></article>' +
       '<article class="stat glass span-3"><div class="stat-label">' + icon('shield') + 'Allow rate</div><div class="stat-value">' + allowRate + '<small>%</small></div><div class="stat-delta up">' + allow + ' of ' + reviews.length + ' proposals</div></article>' +
       '<article class="stat glass span-3"><div class="stat-label">' + icon('alert') + 'Average risk</div><div class="stat-value">' + avg + '<small>/ 100</small></div><div class="stat-delta ' + (avg > 35 ? 'warn' : '') + '">' + riskBand(avg).label + ' band</div></article>' +
-      '<article class="stat glass span-3"><div class="stat-label">' + icon('users') + 'Validator agreement</div><div class="stat-value">5<small>/ 5</small></div><div class="stat-delta up">' + (reviews.length * 5) + ' matching runs</div></article>' +
+      '<article class="stat glass span-3"><div class="stat-label">' + icon('users') + 'Onchain reviews</div><div class="stat-value">' + reviews.length + '<small>STORED</small></div><div class="stat-delta up">consensus-backed rulings</div></article>' +
     '</div>' +
 
     '<div class="guard-grid">' +

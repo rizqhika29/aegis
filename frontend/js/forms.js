@@ -1,7 +1,14 @@
-/* Shared modal flows: file a proposal, deposit, run a guard review. */
+/* Shared modal flows: file a proposal, deposit, run onchain guard review. */
 
 import { icon, openModal, toast, esc, fmtGen } from './ui.js';
 import { getState, createProposal, deposit, reviewProposal, proposalById } from './store.js';
+import { isConnected, hasContract } from './chain.js';
+
+function requireWallet(close) {
+  if (!hasContract()) { toast('Contract not configured', 'Set a deployed contract address in Settings first.', 'error'); return false; }
+  if (!isConnected()) { toast('Wallet required', 'Connect your wallet before sending a transaction.', 'error'); return false; }
+  return true;
+}
 
 export function openProposalModal(options) {
   const opts = options || {};
@@ -24,38 +31,38 @@ export function openProposalModal(options) {
       '<div class="kind-group" data-group="transfer">' +
         '<div class="form-grid">' +
           '<div class="field"><label for="p-amount">Amount (GEN)</label><input class="input" id="p-amount" type="number" min="0" step="0.01" placeholder="8.50" /></div>' +
-          '<div class="field"><label for="p-recipient-name">Recipient name</label><input class="input" id="p-recipient-name" placeholder="Halborn audit escrow" /></div>' +
+          '<div class="field"><label for="p-recipient-name">Recipient label</label><input class="input" id="p-recipient-name" placeholder="Audit escrow" /></div>' +
           '<div class="field span-2"><label for="p-recipient">Recipient address</label><input class="input mono" id="p-recipient" placeholder="0x..." /></div>' +
         '</div>' +
       '</div>' +
       '<div class="kind-group" data-group="add_member" hidden>' +
         '<div class="form-grid">' +
-          '<div class="field"><label for="p-member-name">Member name</label><input class="input" id="p-member-name" placeholder="Sofia Park" /></div>' +
+          '<div class="field"><label for="p-member-name">Member label (UI only)</label><input class="input" id="p-member-name" placeholder="Sofia Park" /></div>' +
           '<div class="field"><label for="p-weight">Voting weight</label><input class="input" id="p-weight" type="number" min="1" max="1000" step="1" placeholder="1" /></div>' +
           '<div class="field span-2"><label for="p-member-address">Member address</label><input class="input mono" id="p-member-address" placeholder="0x..." /></div>' +
         '</div>' +
       '</div>' +
       '<div class="kind-group" data-group="add_clause" hidden>' +
         '<div class="form-grid">' +
+          '<div class="field"><label for="p-clause-id">Clause ID</label><input class="input" id="p-clause-id" placeholder="C6" /></div>' +
+          '<div class="field"><label for="p-severity">Severity</label><select class="select" id="p-severity"><option value="critical">Critical</option><option value="high">High</option><option value="medium" selected>Medium</option><option value="low">Low</option></select></div>' +
           '<div class="field span-2"><label for="p-clause-title">Clause title</label><input class="input" id="p-clause-title" placeholder="Emergency pause authority" /></div>' +
           '<div class="field span-2"><label for="p-clause-text">Clause text</label><textarea class="textarea" id="p-clause-text" placeholder="State the rule, the trigger, and the limit of the power."></textarea></div>' +
-          '<div class="field"><label for="p-severity">Severity</label><select class="select" id="p-severity"><option value="critical">Critical</option><option value="high">High</option><option value="medium" selected>Medium</option><option value="low">Low</option></select></div>' +
-          '<div class="field"><label for="p-category">Category</label><input class="input" id="p-category" value="Constitution" /></div>' +
         '</div>' +
       '</div>' +
       '<div class="field"><label for="p-evidence">Evidence URL</label>' +
         '<input class="input mono" id="p-evidence" placeholder="https://forum.aegis.xyz/t/..." />' +
-        '<span class="hint">The guard fetches this source and stores its SHA-256 digest with the review.</span></div>' +
-      '<div class="note mint">' + icon('lock') + '<span>Filing a proposal freezes owner setup powers. From here, changes execute only through review, vote, two approvers and the timelock.</span></div>' +
+        '<span class="hint">The guard fetches this source and stores its digest in the review.</span></div>' +
+      '<div class="note mint">' + icon('lock') + '<span>Submitting creates an onchain proposal. It will need guard review, vote, timelock, and execution checks before effects apply.</span></div>' +
     '</form>';
 
   openModal({
     title: opts.title ? 'Propose a change' : 'File a proposal',
-    sub: 'The guard reviews it before any vote opens.',
+    sub: 'The proposal is submitted onchain and reviewed by the guard contract.',
     wide: true,
     body: body,
     footer: '<button type="button" class="btn btn-quiet" data-close="1">Cancel</button>' +
-      '<button type="submit" form="proposal-form" class="btn btn-primary">' + icon('send') + 'File for review</button>',
+      '<button type="submit" form="proposal-form" class="btn btn-primary" data-submit>' + icon('send') + 'Submit onchain</button>',
     onMount: function (backdrop, close) {
       const select = backdrop.querySelector('#p-kind');
       const sync = function () {
@@ -68,9 +75,12 @@ export function openProposalModal(options) {
       sync();
 
       const form = backdrop.querySelector('#proposal-form');
-      form.addEventListener('submit', function (event) {
+      const submit = backdrop.querySelector('[data-submit]');
+      form.addEventListener('submit', async function (event) {
         event.preventDefault();
-        const state = getState();
+        if (!requireWallet()) return;
+        submit.disabled = true;
+        submit.textContent = 'Submitting...';
         const value = select.value;
         const payload = {
           kind: value,
@@ -83,14 +93,20 @@ export function openProposalModal(options) {
           memberName: backdrop.querySelector('#p-member-name').value.trim(),
           memberAddress: backdrop.querySelector('#p-member-address').value.trim(),
           weight: backdrop.querySelector('#p-weight').value,
+          clauseId: backdrop.querySelector('#p-clause-id').value.trim(),
           clauseTitle: backdrop.querySelector('#p-clause-title').value.trim(),
           clauseText: backdrop.querySelector('#p-clause-text').value.trim(),
           severity: backdrop.querySelector('#p-severity').value
         };
-        const result = createProposal(payload);
-        if (!result.ok) { toast('Proposal not filed', result.message, 'error'); return; }
+        const result = await createProposal(payload);
+        if (!result.ok) {
+          toast('Proposal not submitted', result.message, 'error');
+          submit.disabled = false;
+          submit.textContent = 'Submit onchain';
+          return;
+        }
         close();
-        toast('Proposal filed', result.proposal.id + ' is now queued for guard review.');
+        toast('Proposal submitted', result.tx ? ('Tx: ' + result.tx.slice(0, 10) + '...') : result.message);
       });
       const cancel = backdrop.querySelector('.modal-foot [data-close]');
       if (cancel) cancel.addEventListener('click', close);
@@ -101,21 +117,29 @@ export function openProposalModal(options) {
 export function openDepositModal() {
   openModal({
     title: 'Deposit into the vault',
-    sub: 'A demo ledger entry. On-chain this is a value transfer to the contract.',
+    sub: 'Sends GEN value to the onchain deposit() method.',
     body: '<form id="deposit-form" class="stack">' +
       '<div class="field"><label for="d-amount">Amount (GEN)</label><input class="input" id="d-amount" type="number" min="0" step="0.01" placeholder="10.00" /></div>' +
-      '<div class="field"><label for="d-source">Source label</label><input class="input" id="d-source" placeholder="Ecosystem grant tranche" /></div>' +
-      '<div class="note">' + icon('vault') + '<span>Deposits increase the guarded balance. Claims and executed payouts are credited to the recipient, not paid out silently.</span></div>' +
+      '<div class="note">' + icon('vault') + '<span>This is a payable onchain transaction. Your connected wallet signs it.</span></div>' +
       '</form>',
     footer: '<button type="button" class="btn btn-quiet" data-close="1">Cancel</button>' +
-      '<button type="submit" form="deposit-form" class="btn btn-primary">Deposit</button>',
+      '<button type="submit" form="deposit-form" class="btn btn-primary" data-submit>Deposit</button>',
     onMount: function (backdrop, close) {
-      backdrop.querySelector('#deposit-form').addEventListener('submit', function (event) {
+      const submit = backdrop.querySelector('[data-submit]');
+      backdrop.querySelector('#deposit-form').addEventListener('submit', async function (event) {
         event.preventDefault();
-        const result = deposit(backdrop.querySelector('#d-amount').value, backdrop.querySelector('#d-source').value.trim());
-        if (!result.ok) { toast('Deposit failed', result.message, 'error'); return; }
+        if (!requireWallet()) return;
+        submit.disabled = true;
+        submit.textContent = 'Submitting...';
+        const result = await deposit(backdrop.querySelector('#d-amount').value);
+        if (!result.ok) {
+          toast('Deposit failed', result.message, 'error');
+          submit.disabled = false;
+          submit.textContent = 'Deposit';
+          return;
+        }
         close();
-        toast('Vault funded', result.message);
+        toast('Deposit submitted', result.message);
       });
       backdrop.querySelector('.modal-foot [data-close]').addEventListener('click', close);
     }
@@ -125,37 +149,32 @@ export function openDepositModal() {
 export function openReviewModal(proposalId) {
   const p = proposalById(proposalId);
   if (!p) return;
-  const options = [
-    { v: 'allow', label: 'Allow', desc: 'Evidence resolves and the action sits inside the charter. The proposal opens for voting.', cls: 'mint' },
-    { v: 'escalate', label: 'Escalate', desc: 'Evidence is incomplete. A 66% override is required to proceed.', cls: 'amber' },
-    { v: 'veto', label: 'Veto', desc: 'A treasury or disclosure clause is violated. The proposal dies before voting.', cls: 'rose' }
-  ].map(function (o) {
-    return '<button type="button" class="review-choice" data-verdict="' + o.v + '" style="text-align:left;padding:14px;border-radius:11px;border:1px solid var(--line);background:rgba(255,255,255,.025);cursor:pointer;display:flex;gap:11px;align-items:flex-start">' +
-      '<span class="pill ' + o.cls + '" style="flex:none">' + o.label + '</span><span class="small muted">' + o.desc + '</span></button>';
-  }).join('');
-
   openModal({
-    title: 'Run the guard review',
+    title: 'Run onchain guard review',
     sub: p.id + ' · ' + fmtGen(p.amount) + ' GEN · ' + p.category,
     wide: true,
     body: '<div class="stack">' +
       '<div class="field"><label>Proposal</label><div class="strong">' + esc(p.title) + '</div></div>' +
-      '<div class="review-section"><div class="mini-label">Evidence manifest (' + (p.evidence || []).length + ')</div>' +
-        (p.evidence || []).map(function (e) {
-          return '<div class="evidence-item"><span class="tag ' + (e.status === 200 ? 'mint' : 'rose') + '">' + e.status + '</span><span class="url">' + esc(e.label) + '</span><span class="sha">' + esc(e.sha) + '</span></div>';
-        }).join('') + '</div>' +
-      '<div class="note">' + icon('alert') + '<span>In the live contract the leader runs the review and validators re-execute it. Here you choose the ruling to explore each downstream state.</span></div>' +
-      '<div class="stack" style="gap:8px">' + options + '</div>' +
+      '<div class="review-section"><div class="mini-label">Evidence URLs (' + (p.evidence || []).length + ')</div>' +
+        ((p.evidence || []).map(function (e) {
+          return '<div class="evidence-item"><span class="tag blue">url</span><span class="url">' + esc(e.url || e.label) + '</span></div>';
+        }).join('') || '<div class="small dim">No evidence URL attached.</div>') + '</div>' +
+      '<div class="note">' + icon('radar') + '<span>This calls <span class="mono">review_proposal</span> onchain. GenLayer validators fetch evidence, run the guard, and reach consensus on the verdict. You cannot pick the verdict manually.</span></div>' +
     '</div>',
+    footer: '<button type="button" class="btn btn-quiet" data-close="1">Cancel</button>' +
+      '<button type="button" class="btn btn-primary" data-run>' + icon('radar') + 'Run onchain review</button>',
     onMount: function (backdrop, close) {
-      backdrop.querySelectorAll('[data-verdict]').forEach(function (button) {
-        button.addEventListener('click', function () {
-          const result = reviewProposal(p.id, button.getAttribute('data-verdict'));
-          if (!result.ok) { toast('Review not recorded', result.message, 'error'); return; }
-          close();
-          toast('Guard ruling stored', result.message);
-        });
+      const run = backdrop.querySelector('[data-run]');
+      run.addEventListener('click', async function () {
+        if (!requireWallet()) return;
+        run.disabled = true;
+        run.textContent = 'Submitting...';
+        const result = await reviewProposal(p.id);
+        if (!result.ok) { toast('Review not submitted', result.message, 'error'); run.disabled = false; run.textContent = 'Run onchain review'; return; }
+        close();
+        toast('Review submitted', 'Guard review transaction was sent onchain.');
       });
+      backdrop.querySelector('[data-close="1"]').addEventListener('click', close);
     }
   });
 }

@@ -1,7 +1,8 @@
-/* Aegis app: hash router, shell, global actions. */
+/* Aegis app: hash router, shell, wallet connect, onchain state. */
 
 import { icon, openModal, toast, esc, shortAddr, statusPill } from './ui.js';
-import { getState, setActing, actingMember } from './store.js';
+import { getState, refresh, startAutoRefresh } from './store.js';
+import { connectWallet, disconnectWallet, getAccount, getConfig, hasContract, isConnected, setConfig, CHAINS } from './chain.js';
 import * as landingPage from './pages/landing.js';
 import * as dashboardPage from './pages/dashboard.js';
 import * as proposalsPage from './pages/proposals.js';
@@ -54,8 +55,8 @@ function sidebar(route, state) {
         navItem('#/dashboard', 'Dashboard', 'grid', active === 'dashboard') +
       '</div>' +
       '<div class="nav-group"><div class="nav-label">Governance</div>' +
-        navItem('#/proposals', 'Proposals', 'scroll', active === 'proposals', live) +
-        navItem('#/guard', 'Guard console', 'radar', active === 'guard', pending) +
+        navItem('#/proposals', 'Proposals', 'scroll', active === 'proposals', live || '') +
+        navItem('#/guard', 'Guard console', 'radar', active === 'guard', pending || '') +
         navItem('#/constitution', 'Constitution', 'scale', active === 'constitution') +
         navItem('#/members', 'Council', 'users', active === 'members') +
       '</div>' +
@@ -67,27 +68,26 @@ function sidebar(route, state) {
       '</div>' +
     '</nav>' +
     '<div class="side-spacer"></div>' +
-    '<div class="side-guard"><div class="top"><span class="live-dot"></span>Guard status nominal</div>' +
-      '<p>5/5 validators agree on the latest ruling. Vault ' + (state.treasury.frozen ? 'frozen' : 'open') + '.</p>' +
+    '<div class="side-guard"><div class="top"><span class="live-dot"></span>' + (state.loading ? 'Syncing onchain...' : (state.error ? 'Onchain sync issue' : 'Onchain connected')) + '</div>' +
+      '<p>Vault ' + (state.treasury.frozen ? 'frozen' : 'open') + '. ' + (hasContract() ? 'Contract ' + shortAddr(state.dao.contract) : 'Set contract in Settings.') + '</p>' +
       '<div class="weight-bar meter"><i style="width:100%"></i></div></div>' +
-    '<div class="side-foot"><span class="side-net"><span class="net-dot"></span>' + esc(state.dao.network) + '</span>' +
+    '<div class="side-foot"><span class="side-net"><span class="net-dot"></span>' + esc(state.dao.network || getConfig().network) + '</span>' +
       '<a href="#/settings" aria-label="Settings">' + icon('settings') + '</a></div>' +
   '</aside>';
 }
 
 function topbar(route, state) {
-  const member = actingMember();
+  const acct = getAccount();
   const title = route.name === 'proposal' ? 'Proposal detail' : (TITLES[route.name] || 'Dashboard');
+  const walletLabel = acct ? shortAddr(acct) : 'Connect wallet';
   return '<header class="topbar">' +
     '<button class="icon-btn menu-btn" type="button" data-menu aria-label="Open navigation">' + icon('menu') + '</button>' +
     '<div class="crumb"><span>Aegis</span><span class="sep">/</span><b>' + esc(title) + '</b></div>' +
     '<div class="top-actions">' +
       '<button class="top-search" type="button" data-search aria-label="Search">' + icon('search') + '<span>Search proposals</span><kbd>Ctrl K</kbd></button>' +
-      '<div class="acting"><span class="avatar h' + (member ? member.hue + 1 : 1) + '" style="width:24px;height:24px;font-size:8px">' + (member ? esc(member.name[0]) : '?') + '</span>' +
-        '<select id="acting-select" aria-label="Acting identity">' + state.members.map(function (m) {
-          return '<option value="' + m.address + '"' + (m.address === state.acting ? ' selected' : '') + '>' + esc(m.name) + '</option>';
-        }).join('') + '</select><span class="caret">▾</span></div>' +
-      '<button class="btn btn-ghost btn-sm" type="button" data-connect>' + icon('wallet') + '<span>Connect</span></button>' +
+      '<div class="acting" title="' + esc(acct || 'No wallet connected') + '"><span class="avatar h1" style="width:24px;height:24px;font-size:8px">' + (acct ? 'W' : '?') + '</span>' +
+        '<span class="small mono">' + esc(acct ? shortAddr(acct) : 'Wallet') + '</span></div>' +
+      '<button class="btn btn-ghost btn-sm" type="button" data-connect>' + icon('wallet') + '<span>' + esc(walletLabel) + '</span></button>' +
     '</div>' +
   '</header>';
 }
@@ -111,8 +111,8 @@ function openSearch() {
     { href: '#/guard', label: 'Guard console', meta: 'Rulings and evidence' },
     { href: '#/constitution', label: 'Constitution', meta: 'Clauses and amendments' },
     { href: '#/members', label: 'Council', meta: 'Members and guardians' },
-    { href: '#/treasury', label: 'Treasury', meta: 'Vault and ledger' },
-    { href: '#/settings', label: 'Settings', meta: 'Connection and identity' }
+    { href: '#/treasury', label: 'Treasury', meta: 'Vault and claims' },
+    { href: '#/settings', label: 'Settings', meta: 'Connection and wallet' }
   ];
   const pages = links.map(function (l) {
     return '<a class="search-result" href="' + l.href + '" data-result><span class="act-ic mint">' + icon('arrow') + '</span>' +
@@ -150,35 +150,51 @@ function openSearch() {
           const text = (el.textContent + ' ' + (el.getAttribute('data-search') || '')).toLowerCase();
           el.style.display = !q || text.indexOf(q) !== -1 ? 'flex' : 'none';
         });
-        const pageHits = Array.from(pageBox.querySelectorAll('[data-result]')).some(function (el) { return el.style.display !== 'none'; });
-        const propHits = Array.from(propBox.querySelectorAll('[data-result]')).some(function (el) { return el.style.display !== 'none'; });
-        pageBox.style.display = pageHits ? 'block' : 'none';
-        propBox.style.display = propHits ? 'block' : 'none';
+        pageBox.style.display = Array.from(pageBox.querySelectorAll('[data-result]')).some(function (el) { return el.style.display !== 'none'; }) ? 'block' : 'none';
+        propBox.style.display = Array.from(propBox.querySelectorAll('[data-result]')).some(function (el) { return el.style.display !== 'none'; }) ? 'block' : 'none';
       });
       input.focus();
     }
   });
 }
 
+async function doConnect() {
+  try {
+    const addr = await connectWallet();
+    toast('Wallet connected', shortAddr(addr));
+    await refresh();
+  } catch (err) {
+    toast('Wallet connection failed', err.message || String(err), 'error');
+  }
+}
+
 function openConnect() {
   const state = getState();
+  const acct = getAccount();
+  const connected = isConnected();
   openModal({
-    title: 'Wallet bridge',
-    sub: 'This build runs locally. No key touches the page.',
+    title: connected ? 'Wallet connected' : 'Connect wallet',
+    sub: connected ? 'Transactions are signed by your connected wallet.' : 'Connect MetaMask to send onchain transactions.',
     body: '<div class="stack">' +
-      '<div class="note">' + icon('alert') + '<span>The demo store simulates reads and writes so every flow is explorable. To go live, wire the action layer to a deployed Aegis contract through a GenLayer wallet adapter.</span></div>' +
-      '<div class="field"><label>Contract address</label><div class="digest-line"><span class="ok"></span><span>' + esc(state.dao.contract) + '</span>' +
-        '<button class="btn btn-quiet btn-sm" type="button" id="copy-contract" style="margin-left:auto">Copy</button></div></div>' +
-      '<div class="spread"><span class="small dim">Network</span><span class="pill mint">' + esc(state.dao.network) + '</span></div>' +
-      '<div class="spread"><span class="small dim">Signer</span><span class="small"><b class="strong">' + esc(actingMember().name) + '</b> · demo identity</span></div>' +
-      '<div class="note mint">' + icon('shield') + '<span>Voting, filing and executing are disabled at the contract level until the guard review, vote, timelock and two-approver floor are satisfied.</span></div>' +
+      '<div class="field"><label>Network</label><div class="digest-line"><span class="ok"></span><span>' + esc(getConfig().network) + '</span></div></div>' +
+      '<div class="field"><label>Contract address</label><div class="digest-line"><span class="ok"></span><span>' + esc(state.dao.contract || 'Not configured') + '</span></div></div>' +
+      '<div class="field"><label>Account</label><div class="digest-line"><span class="ok"></span><span>' + esc(acct || 'Not connected') + '</span></div></div>' +
+      (!hasContract() ? '<div class="note">' + icon('alert') + '<span>Set a deployed DaoGuard contract address in Settings before sending transactions.</span></div>' : '') +
+      '<div class="note mint">' + icon('shield') + '<span>Writes go onchain through GenLayer. Read data is fetched directly from the contract.</span></div>' +
     '</div>',
-    footer: '<a class="btn btn-quiet" href="#/settings">Open settings</a><button class="btn btn-primary" type="button" data-close-modal>Continue with demo</button>',
+    footer: (connected ? '<button class="btn btn-quiet" type="button" data-disconnect>Disconnect</button>' : '') +
+      '<a class="btn btn-quiet" href="#/settings">Settings</a>' +
+      '<button class="btn btn-primary" type="button" data-connect-wallet>' + (connected ? 'Reconnect' : 'Connect wallet') + '</button>',
     onMount: function (backdrop, close) {
-      backdrop.querySelector('#copy-contract').addEventListener('click', function () {
-        if (navigator.clipboard) navigator.clipboard.writeText(state.dao.contract).then(function () { toast('Copied', 'Contract address copied.'); });
+      const btn = backdrop.querySelector('[data-connect-wallet]');
+      btn.addEventListener('click', async function () {
+        btn.disabled = true;
+        btn.textContent = 'Connecting...';
+        await doConnect();
+        close();
       });
-      backdrop.querySelector('[data-close-modal]').addEventListener('click', close);
+      const dis = backdrop.querySelector('[data-disconnect]');
+      if (dis) dis.addEventListener('click', async function () { await disconnectWallet(); close(); toast('Wallet disconnected', 'You can reconnect anytime.'); });
     }
   });
 }
@@ -191,14 +207,10 @@ function bindShell(route) {
   if (menu) menu.addEventListener('click', function () { shellEl.classList.toggle('drawer-open'); });
   if (scrim) scrim.addEventListener('click', closeDrawer);
   root.querySelectorAll('.nav-item').forEach(function (el) { el.addEventListener('click', closeDrawer); });
-
-  root.querySelector('[data-search]').addEventListener('click', openSearch);
-  root.querySelector('[data-connect]').addEventListener('click', openConnect);
-  const select = root.querySelector('#acting-select');
-  if (select) select.addEventListener('change', function () {
-    setActing(select.value);
-    toast('Identity switched', 'Now acting as ' + select.options[select.selectedIndex].text + '.');
-  });
+  const searchBtn = root.querySelector('[data-search]');
+  if (searchBtn) searchBtn.addEventListener('click', openSearch);
+  const connectBtn = root.querySelector('[data-connect]');
+  if (connectBtn) connectBtn.addEventListener('click', openConnect);
 }
 
 function renderRoute(scroll) {
@@ -210,10 +222,8 @@ function renderRoute(scroll) {
   } else {
     let html = '';
     let page = null;
-    if (route.name === 'proposal') {
-      page = proposalPage; html = proposalPage.render({ id: route.id });
-      document.title = 'Proposal ' + route.id + ' · Aegis';
-    } else if (route.name === 'dashboard') { page = dashboardPage; html = dashboardPage.render(); document.title = 'Dashboard · Aegis'; }
+    if (route.name === 'proposal') { page = proposalPage; html = proposalPage.render({ id: route.id }); document.title = 'Proposal ' + route.id + ' · Aegis'; }
+    else if (route.name === 'dashboard') { page = dashboardPage; html = dashboardPage.render(); document.title = 'Dashboard · Aegis'; }
     else if (route.name === 'proposals') { page = proposalsPage; html = proposalsPage.render(); document.title = 'Proposals · Aegis'; }
     else if (route.name === 'treasury') { page = treasuryPage; html = treasuryPage.render(); document.title = 'Treasury · Aegis'; }
     else if (route.name === 'members') { page = membersPage; html = membersPage.render(); document.title = 'Council · Aegis'; }
@@ -232,21 +242,22 @@ function renderRoute(scroll) {
 }
 
 let lastHash = window.location.hash;
-window.addEventListener('hashchange', function () {
-  lastHash = window.location.hash;
-  renderRoute(true);
-});
-
-window.addEventListener('aegis:change', function () {
-  renderRoute(false);
-});
+window.addEventListener('hashchange', function () { lastHash = window.location.hash; renderRoute(true); });
+window.addEventListener('aegis:change', function () { renderRoute(false); });
+window.addEventListener('aegis:config', function () { refresh().catch(function () {}); });
+window.addEventListener('aegis:wallet', function () { refresh().catch(function () {}); });
 
 document.addEventListener('keydown', function (event) {
-  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
-    event.preventDefault();
-    openSearch();
-  }
+  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') { event.preventDefault(); openSearch(); }
 });
+
+if (window.ethereum && window.ethereum.on) {
+  window.ethereum.on('accountsChanged', function (accounts) {
+    if (accounts && accounts[0]) { connectWallet().catch(function () {}); }
+    else { disconnectWallet().catch(function () {}); }
+  });
+  window.ethereum.on('chainChanged', function () { refresh().catch(function () {}); });
+}
 
 const skipLink = document.querySelector('.skip-link');
 if (skipLink) skipLink.addEventListener('click', function (event) {
@@ -258,3 +269,5 @@ if (skipLink) skipLink.addEventListener('click', function (event) {
 });
 
 renderRoute(true);
+startAutoRefresh(30000);
+refresh().catch(function (err) { console.warn('Initial refresh failed', err); });

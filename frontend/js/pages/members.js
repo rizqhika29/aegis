@@ -60,7 +60,7 @@ export function render() {
             '<div class="check pass"><span class="ic">' + icon('check') + '</span><span>Removal cannot orphan the approver floor</span></div>' +
             '<div class="check pass"><span class="ic">' + icon('check') + '</span><span>Quorum and approval are separate tests</span></div>' +
           '</div>' +
-          '<div class="note" style="margin-top:14px">' + icon('alert') + '<span>The demo lets you file the proposal directly; on Studio it would need a guardian review, a vote, two approvers and the timelock.</span></div>' +
+          '<div class="note" style="margin-top:14px">' + icon('alert') + '<span>Membership changes are submitted as onchain proposals and must pass guard review, vote, timelock, and execution checks.</span></div>' +
         '</section>' +
       '</aside>' +
     '</div>' +
