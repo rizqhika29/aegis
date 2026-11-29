@@ -16,6 +16,7 @@ const HARDCODED_NETWORK = 'studionet';
 let readClient = null;
 let writeClient = null;
 let account = null;
+let selectedProvider = null;
 let listeners = [];
 
 function emit(event, detail) {
@@ -53,20 +54,22 @@ export function getWriteClient() {
     writeClient = createClient({
       chain: getChain().chain,
       account: account,
-      provider: window.ethereum
+      provider: selectedProvider || window.ethereum
     });
   }
   return writeClient;
 }
 
-export async function connectWallet() {
-  if (!window.ethereum) {
-    throw new Error('No wallet provider found. Install MetaMask to connect.');
+export async function connectWallet(provider) {
+  const p = provider || window.ethereum;
+  if (!p) {
+    throw new Error('No wallet provider found. Install MetaMask or another wallet.');
   }
-  const accounts = await window.ethereum.request({ method: 'eth_requestAccounts' });
+  const accounts = await p.request({ method: 'eth_requestAccounts' });
   const list = Array.isArray(accounts) ? accounts : [];
   if (!list.length) throw new Error('No account returned by wallet.');
   account = list[0];
+  selectedProvider = p;
   writeClient = null;
   emit('aegis:wallet', { account: account, connected: true });
   return account;
@@ -75,6 +78,7 @@ export async function connectWallet() {
 export async function disconnectWallet() {
   account = null;
   writeClient = null;
+  selectedProvider = null;
   emit('aegis:wallet', { account: null, connected: false });
 }
 

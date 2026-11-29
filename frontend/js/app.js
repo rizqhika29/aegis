@@ -2,7 +2,8 @@
 
 import { icon, openModal, toast, esc, shortAddr, statusPill } from './ui.js';
 import { getState, refresh, startAutoRefresh } from './store.js';
-import { connectWallet, disconnectWallet, getAccount, getConfig, hasContract, isConnected, setConfig, CHAINS } from './chain.js';
+import { connectWallet, disconnectWallet, getAccount, getConfig, hasContract, isConnected } from './chain.js';
+import { discoverWallets } from './wallets.js';
 import * as landingPage from './pages/landing.js';
 import * as dashboardPage from './pages/dashboard.js';
 import * as proposalsPage from './pages/proposals.js';
@@ -152,9 +153,9 @@ function openSearch() {
   });
 }
 
-async function doConnect() {
+async function doConnect(provider) {
   try {
-    const addr = await connectWallet();
+    const addr = await connectWallet(provider);
     toast('Wallet connected', shortAddr(addr));
     await refresh();
   } catch (err) {
@@ -163,32 +164,48 @@ async function doConnect() {
   }
 }
 
-function openConnect() {
+async function openConnect() {
   const state = getState();
   const acct = getAccount();
   const connected = isConnected();
+  const wallets = await discoverWallets(500);
+
+  const walletButtons = wallets.length ? wallets.map(function (w, i) {
+    const iconHtml = w.info.icon
+      ? '<img src="' + esc(w.info.icon) + '" alt="" style="width:24px;height:24px;border-radius:6px;object-fit:contain;background:#fff1;padding:2px">'
+      : '<span class="act-ic blue">' + icon('wallet') + '</span>';
+    return '<button type="button" class="btn btn-ghost btn-block" data-wallet="' + i + '" style="justify-content:flex-start;gap:10px;padding:12px 14px">' +
+      iconHtml + '<span style="text-align:left"><b style="display:block">' + esc(w.info.name || 'Wallet') + '</b><span class="tiny dim">' + esc(w.info.rdns || '') + '</span></span></button>';
+  }).join('') : '<div class="note">' + icon('alert') + '<span>No wallet detected. Install MetaMask or another browser wallet, then try again.</span></div>';
+
   openModal({
-    title: connected ? 'Wallet connected' : 'Connect wallet',
-    sub: connected ? 'Transactions are signed by your connected wallet.' : 'Connect MetaMask to send onchain transactions.',
+    title: connected ? 'Wallet' : 'Connect wallet',
+    sub: connected ? 'Your wallet is connected.' : 'Pilih wallet yang ingin kamu pakai. Tidak ada rebutan provider.',
     body: '<div class="stack">' +
       '<div class="field"><label>Network</label><div class="digest-line"><span class="ok"></span><span>' + esc(getConfig().network) + '</span></div></div>' +
-      '<div class="field"><label>Contract address</label><div class="digest-line"><span class="ok"></span><span>' + esc(state.dao.contract || 'Not configured') + '</span></div></div>' +
-      '<div class="field"><label>Account</label><div class="digest-line"><span class="ok"></span><span>' + esc(acct || 'Not connected') + '</span></div></div>' +
-
-      '<div class="note mint">' + icon('shield') + '<span>Writes go onchain through GenLayer. Read data is fetched directly from the contract.</span></div>' +
+      '<div class="field"><label>Contract</label><div class="digest-line"><span class="ok"></span><span class="mono tiny">' + esc(state.dao.contract || '') + '</span></div></div>' +
+      '<div class="field"><label>Account</label><div class="digest-line"><span class="ok"></span><span class="mono tiny">' + esc(acct || 'Not connected') + '</span></div></div>' +
+      '<div class="field"><label>' + (connected ? 'Reconnect with' : 'Available wallets') + '</label><div class="stack" style="gap:8px">' + walletButtons + '</div></div>' +
+      '<div class="note mint">' + icon('shield') + '<span>Kamu memilih provider wallet sendiri. Transaksi onchain ditandatangani oleh wallet yang dipilih.</span></div>' +
     '</div>',
     footer: (connected ? '<button class="btn btn-quiet" type="button" data-disconnect>Disconnect</button>' : '') +
-      '<button class="btn btn-primary" type="button" data-connect-wallet>' + (connected ? 'Reconnect' : 'Connect wallet') + '</button>',
+      '<button class="btn btn-quiet" type="button" data-close-modal>Close</button>',
     onMount: function (backdrop, close) {
-      const btn = backdrop.querySelector('[data-connect-wallet]');
-      btn.addEventListener('click', async function () {
-        btn.disabled = true;
-        btn.textContent = 'Connecting...';
-        await doConnect();
-        close();
+      backdrop.querySelectorAll('[data-wallet]').forEach(function (btn) {
+        btn.addEventListener('click', async function () {
+          const idx = Number(btn.getAttribute('data-wallet'));
+          const w = wallets[idx];
+          if (!w) return;
+          btn.disabled = true;
+          btn.style.opacity = '0.7';
+          await doConnect(w.provider);
+          close();
+        });
       });
       const dis = backdrop.querySelector('[data-disconnect]');
       if (dis) dis.addEventListener('click', async function () { await disconnectWallet(); close(); toast('Wallet disconnected', 'You can reconnect anytime.'); });
+      const closeBtn = backdrop.querySelector('[data-close-modal]');
+      if (closeBtn) closeBtn.addEventListener('click', close);
     }
   });
 }
