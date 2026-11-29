@@ -28,7 +28,7 @@ export function onChainChange(fn) { listeners.push(fn); return function () { lis
 export function getConfig() { return { contract: HARDCODED_CONTRACT, network: HARDCODED_NETWORK }; }
 export function getAccount() { return account; }
 export function getChain() { return CHAINS[HARDCODED_NETWORK] || CHAINS.studionet; }
-export function isConnected() { return !!account && !!writeClient; }
+export function isConnected() { return !!account; }
 export function hasContract() { return true; }
 export function setConfig() { /* hardcoded */ }
 
@@ -41,7 +41,14 @@ export function getReadClient() {
 }
 
 export function getWriteClient() {
-  if (!writeClient) throw new Error('Wallet not connected.');
+  if (!account) throw new Error('Wallet not connected.');
+  if (!writeClient) {
+    writeClient = createClient({
+      chain: getChain().chain,
+      account: account,
+      provider: window.ethereum
+    });
+  }
   return writeClient;
 }
 
@@ -50,20 +57,10 @@ export async function connectWallet() {
     throw new Error('No wallet provider found. Install MetaMask to connect.');
   }
   const accounts = await window.ethereum.request({ method: 'eth_requestAccounts' });
-  if (!accounts || !accounts.length) throw new Error('No account returned by wallet.');
-  account = accounts[0];
-  const chain = getChain().chain;
-  writeClient = createClient({
-    chain: chain,
-    account: account,
-    provider: window.ethereum
-  });
-  try {
-    await writeClient.connect(HARDCODED_NETWORK);
-  } catch (err) {
-    // Snap/chain switch may fail on regular MetaMask; writes can still work via provider routing.
-    console.warn('connect() warning:', err);
-  }
+  const list = Array.isArray(accounts) ? accounts : [];
+  if (!list.length) throw new Error('No account returned by wallet.');
+  account = list[0];
+  writeClient = null;
   emit('aegis:wallet', { account: account, connected: true });
   return account;
 }
