@@ -3,6 +3,7 @@
 import { createClient } from 'genlayer-js';
 import { studionet, testnetBradbury, localnet } from 'genlayer-js/chains';
 import { TransactionStatus } from 'genlayer-js/types';
+import { rpcRead, rpcClear, readKey, READ_TTL_MS } from './rpc.js';
 
 const CHAINS = {
   studionet: { chain: studionet, name: 'studionet', id: studionet.id },
@@ -90,10 +91,13 @@ export function shortAddress(addr) {
 export async function readContract(functionName, args) {
   if (!hasContract()) throw new Error('Contract address is not configured.');
   const client = getReadClient();
-  return client.readContract({
-    address: HARDCODED_CONTRACT,
-    functionName: functionName,
-    args: args || []
+  const a = args || [];
+  return rpcRead(readKey(functionName, a), READ_TTL_MS, function () {
+    return client.readContract({
+      address: HARDCODED_CONTRACT,
+      functionName: functionName,
+      args: a
+    });
   });
 }
 
@@ -165,6 +169,7 @@ export async function writeContract(functionName, args, options) {
   if (!ok) {
     throw new Error('Transaction ' + statusName + (execName ? ' / ' + execName : ''));
   }
+  rpcClear();
   return { hash: txHash, receipt: receipt };
 }
 
