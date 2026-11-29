@@ -112,7 +112,7 @@ export function mount(root) {
   root.querySelector('[data-refresh]').addEventListener('click', async function (e) {
     const btn = e.currentTarget;
     btn.disabled = true;
-    await refresh();
+    await refresh(true);
     btn.disabled = false;
     toast('Synced', 'Onchain state refreshed.');
   });

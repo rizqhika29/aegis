@@ -7,6 +7,7 @@ let loading = false;
 let loadError = '';
 let refreshTimer = null;
 let refreshSeq = 0;
+let lastRefreshAt = 0;
 
 function emptyState() {
   return {
@@ -225,7 +226,10 @@ function hashHue(addr) {
   return Math.abs(h) % 4;
 }
 
-export async function refresh() {
+export async function refresh(force) {
+  const now = Date.now();
+  if (!force && now - lastRefreshAt < 15000) return state;
+  lastRefreshAt = now;
   const seq = ++refreshSeq;
   if (!hasContract()) {
     state = emptyState();
@@ -253,14 +257,19 @@ export async function refresh() {
       const chunk = await readContract('get_proposal_ids', [off, Math.min(100, propCount - off)]);
       ids = ids.concat(Array.isArray(chunk) ? chunk : []);
     }
-    const proposalDetails = await Promise.all(ids.map(async function (id) {
-      const [p, reviews, tallyData] = await Promise.all([
-        readContract('get_proposal', [id]),
-        readContract('get_proposal_reviews', [id]).catch(function () { return []; }),
-        readContract('get_tally', [id]).catch(function () { return null; })
-      ]);
-      return { p: p, reviews: Array.isArray(reviews) ? reviews : [], tallyData: tallyData };
-    }));
+    const proposalDetails = [];
+    for (let i = 0; i < ids.length; i++) {
+      const id = ids[i];
+      try {
+        const p = await readContract('get_proposal', [id]);
+        let reviews = [];
+        if (p && p.review_id) {
+          reviews = await readContract('get_proposal_reviews', [id]).catch(function () { return []; });
+        }
+        proposalDetails.push({ p: p, reviews: Array.isArray(reviews) ? reviews : [], tallyData: null });
+      } catch (e) { /* skip proposal on transient error */ }
+      if (i < ids.length - 1) await new Promise(function (r) { setTimeout(r, 120); });
+    }
 
     if (seq !== refreshSeq) return state;
 
@@ -363,7 +372,7 @@ function esc(v) { return String(v == null ? '' : v).replace(/&/g, '&amp;').repla
 
 export function startAutoRefresh(ms) {
   stopAutoRefresh();
-  refreshTimer = setInterval(function () { refresh().catch(function () {}); }, ms || 30000);
+  refreshTimer = setInterval(function () { refresh().catch(function () {}); }, ms || 60000);
 }
 
 export function stopAutoRefresh() {
