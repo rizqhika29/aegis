@@ -835,6 +835,14 @@ class DaoGuard(gl.contract.Contract):
                 ERROR_EXPECTED + action + ' now requires a passed governance proposal'
             )
 
+    def _active_clause_count(self) -> int:
+        count = 0
+        for clause_id in self.clause_ids:
+            clause = self.clauses.get(clause_id)
+            if clause is not None and clause.active:
+                count += 1
+        return count
+
     def _apply_add_clause(self, clause_id: str, title: str, text: str, severity: str) -> None:
         normalized_id = clause_id.strip().upper()
         if len(normalized_id) < 2 or len(normalized_id) > 24:
@@ -845,6 +853,11 @@ class DaoGuard(gl.contract.Contract):
             raise gl.vm.UserError(ERROR_EXPECTED + 'severity must be one of: ' + ', '.join(SEVERITIES))
         if len(title.strip()) < 4 or len(text.strip()) < 20:
             raise gl.vm.UserError(ERROR_EXPECTED + 'clause title or text is too short')
+        if self._active_clause_count() >= MAX_CLAUSES_IN_PROMPT:
+            raise gl.vm.UserError(
+                ERROR_EXPECTED + 'active clause limit reached ('
+                + str(MAX_CLAUSES_IN_PROMPT) + '); deactivate or replace a clause first'
+            )
         self.clauses[normalized_id] = Clause(
             clause_id=normalized_id,
             title=title.strip()[:160],
@@ -873,7 +886,14 @@ class DaoGuard(gl.contract.Contract):
         clause = self.clauses.get(clause_id.strip().upper())
         if clause is None:
             raise gl.vm.UserError(ERROR_EXPECTED + 'unknown clause: ' + clause_id)
-        clause.active = bool(active)
+        new_active = bool(active)
+        if new_active and not clause.active:
+            if self._active_clause_count() >= MAX_CLAUSES_IN_PROMPT:
+                raise gl.vm.UserError(
+                    ERROR_EXPECTED + 'active clause limit reached ('
+                    + str(MAX_CLAUSES_IN_PROMPT) + '); deactivate or replace a clause first'
+                )
+        clause.active = new_active
         self.constitution_version = int(self.constitution_version) + 1
 
     def _apply_set_governance(
@@ -981,10 +1001,22 @@ class DaoGuard(gl.contract.Contract):
                 'text': clause.text,
                 'severity': clause.severity,
             })
-        evidence = _parse_evidence(proposal.evidence_json)
-        for url in extra_evidence:
-            if url not in evidence:
-                evidence.append(url)
+        original_evidence = _parse_evidence(proposal.evidence_json)
+        if extra_evidence:
+            evidence = []
+            for url in extra_evidence:
+                if url not in evidence:
+                    evidence.append(url)
+            for url in original_evidence:
+                if url not in evidence:
+                    evidence.append(url)
+            if len(evidence) > MAX_EVIDENCE:
+                fresh_set = set(extra_evidence)
+                kept_fresh = [u for u in evidence if u in fresh_set]
+                kept_orig = [u for u in evidence if u not in fresh_set]
+                evidence = (kept_fresh + kept_orig)[:MAX_EVIDENCE]
+        else:
+            evidence = original_evidence
         proposal_view = {
             'proposal_id': proposal.proposal_id,
             'category': proposal.category,
@@ -1465,6 +1497,8 @@ class DaoGuard(gl.contract.Contract):
             raise gl.vm.UserError(ERROR_EXPECTED + 'proposal is not approved')
         if self.frozen:
             raise gl.vm.UserError(ERROR_EXPECTED + 'treasury is frozen')
+        if _now_unix() >= int(proposal.created_unix) + PROPOSAL_TTL_SECONDS:
+            raise gl.vm.UserError(ERROR_EXPECTED + 'proposal has expired and cannot be executed')
         unlock = int(proposal.finalized_unix) + int(self.timelock_seconds)
         if _now_unix() < unlock:
             raise gl.vm.UserError(ERROR_EXPECTED + 'execution timelock has not elapsed')
