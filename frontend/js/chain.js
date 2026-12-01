@@ -11,7 +11,7 @@ const CHAINS = {
   testnet_bradbury: { chain: testnetBradbury, name: 'testnet_bradbury', id: testnetBradbury.id }
 };
 
-const HARDCODED_CONTRACT = '0xf19cb17488faC0b3eeA3Cab1147b62D4EACB4bFd';
+const HARDCODED_CONTRACT = '0x5e05d72f40C6E7ffc22A00F7578eCFa741c40e18';
 const HARDCODED_NETWORK = 'studionet';
 
 let readClient = null;

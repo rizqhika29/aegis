@@ -163,10 +163,11 @@ vanilla ES modules, with hash routing. There is no npm install and no build step
 # open http://localhost:8080
 ```
 
-Configure it in `#/settings` with your deployed DaoGuard contract address and
-network, then connect MetaMask. The frontend reads onchain state through
-`genlayer-js` and sends wallet-signed transactions for proposal creation, guard
-review, voting, finalization, execution, deposits, claims, and freeze/unfreeze.
+The frontend is preconfigured for the corrected DaoGuard contract on **Studionet**:
+`0x5e05d72f40C6E7ffc22A00F7578eCFa741c40e18`. Connect a wallet, pick your provider
+from the wallet picker, and interact onchain. The frontend reads onchain state
+through `genlayer-js` and sends wallet-signed transactions for proposal creation,
+guard review, voting, finalization, execution, deposits, and claims.
 See [frontend/README.md](frontend/README.md) for routes and setup.
 
 ### Deploy to Vercel

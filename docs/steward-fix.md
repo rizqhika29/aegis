@@ -83,4 +83,4 @@ Flow:
 ## Verification notes
 
 - `python -m py_compile contracts/dao_guard.py` passes.
-- The currently deployed production studionet contract (`0xf19cb17488faC0b3eeA3Cab1147b62D4EACB4bFd`) is the previous version. Deploy `contracts/dao_guard.py` as a new corrected version and link the new address in steward/submission response.
+- Previous studionet contract: `0xf19cb17488faC0b3eeA3Cab1147b62D4EACB4bFd`. Frontend and README are updated to the corrected contract: `0x5e05d72f40C6E7ffc22A00F7578eCFa741c40e18`.
